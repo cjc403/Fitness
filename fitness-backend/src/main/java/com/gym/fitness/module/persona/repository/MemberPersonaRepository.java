@@ -1,0 +1,45 @@
+package com.gym.fitness.module.persona.repository;
+
+import com.gym.fitness.module.persona.entity.MemberPersonaEntity;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Optional;
+
+public interface MemberPersonaRepository extends JpaRepository<MemberPersonaEntity, Long> {
+
+    Optional<MemberPersonaEntity> findByMemberId(Long memberId);
+
+    List<MemberPersonaEntity> findByMemberIdIn(Collection<Long> memberIds);
+
+    long countByVenueId(Long venueId);
+
+    long countByStage(String stage);
+
+    /** 人群筛选：门店必填，其余条件可选。活动的人群选择也走这里。 */
+    @Query("select p from MemberPersonaEntity p where (:venueId is null or p.venueId = :venueId)"
+            + " and (:stage is null or p.stage = :stage)"
+            + " and (:minScore is null or p.compositeScore >= :minScore)"
+            + " and (:minRisk is null or p.churnRisk >= :minRisk)"
+            + " and (:inactiveDays is null or p.daysSinceLastVisit >= :inactiveDays)"
+            + " and (:tagCode is null or exists (select 1 from MemberPersonaTagEntity t"
+            + "     where t.memberId = p.memberId and t.tagCode = :tagCode))")
+    Page<MemberPersonaEntity> search(@Param("venueId") Long venueId,
+                                     @Param("stage") String stage,
+                                     @Param("minScore") Integer minScore,
+                                     @Param("minRisk") Integer minRisk,
+                                     @Param("inactiveDays") Integer inactiveDays,
+                                     @Param("tagCode") String tagCode,
+                                     Pageable pageable);
+
+    @Query("select p.stage, count(p) from MemberPersonaEntity p where (:venueId is null or p.venueId = :venueId) group by p.stage")
+    List<Object[]> countGroupByStage(@Param("venueId") Long venueId);
+
+    @Query("select p from MemberPersonaEntity p where p.venueId = :venueId order by p.compositeScore desc")
+    List<MemberPersonaEntity> findTopByVenue(@Param("venueId") Long venueId, Pageable pageable);
+}
