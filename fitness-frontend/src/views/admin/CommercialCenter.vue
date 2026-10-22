@@ -70,6 +70,12 @@
       <el-tab-pane v-if="can('MEMBERSHIP_READ')" label="私教消课与结算" name="training"><TrainingPanel @changed="loadAll" @go="onTrainingGuide" /></el-tab-pane>
       <el-tab-pane v-if="can('REFUND_REQUEST')" label="退款申请 / 审批" name="refunds"><RefundPanel ref="refundPanel" :entitlements="entitlements" :orders="orders" @changed="loadAll" /></el-tab-pane>
       <el-tab-pane v-if="can('FINANCE_REPORT_READ')" label="财务对账报表" name="finance-report"><FinanceReportPanel /></el-tab-pane>
+      <el-tab-pane v-if="can('COUPON_READ')" label="营销活动" name="campaigns" lazy>
+        <div class="tab-head">
+          <div><h2>营销活动</h2><p>用会员画像圈人、绑券发放，再用真实核销复盘；与「会员画像 → 用这批人做活动」是同一套数据。</p></div>
+        </div>
+        <CampaignPanel />
+      </el-tab-pane>
       <el-tab-pane v-if="can('COUPON_READ')" label="优惠券" name="coupons">
         <div class="tab-head"><div><h2>优惠券</h2><p>建券并发放给会员；会员开卡时可直接抵扣，折后实收金额进精确价值账（退款按实付）。</p></div><el-button v-if="can('COUPON_WRITE')" type="primary" @click="openCoupon()"><el-icon><Plus/></el-icon> 新建优惠券</el-button></div>
         <el-table :data="couponTemplates" stripe>
@@ -131,6 +137,7 @@ import { refundIntent } from '@/utils/financeUi.mjs'
 import { createCouponTemplate, issueCoupon, listCouponTemplates, quoteCouponForMember, updateCouponTemplate, type CouponQuoteOption, type CouponTemplate } from '@/api/modules/coupon'
 import RefundPanel from '@/components/RefundPanel.vue'
 import FinanceReportPanel from '@/components/FinanceReportPanel.vue'
+import CampaignPanel from '@/components/CampaignPanel.vue'
 import { listMembers, type Member } from '@/api/modules/member'
 import { listVenues, type Venue } from '@/api/modules/venue'
 import { createProduct, createSale, deleteProduct, freezeEntitlement, getCommercialOverview, issueInvoice, listAccessRecords, listDocuments, listEntitlements, listOrders, listPayments, listProducts, renewEntitlement, scanAccess, transferEntitlement, unfreezeEntitlement, updateProduct, type AccessRecord, type BusinessDocument, type CommercialOverview, type Entitlement, type Order, type Payment, type Product, getProductVenueScope, setProductVenueScope } from '@/api/modules/commercial'
