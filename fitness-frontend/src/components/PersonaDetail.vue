@@ -9,26 +9,53 @@ import { getPersona, type PersonaView } from '@/api/modules/persona'
  */
 const props = defineProps<{ memberId: number | null }>()
 
+/**
+ * 单次读取的超时上限。
+ * 不设上限的话，请求一旦卡在无响应的连接上（比如后端正好在重启），
+ * 抽屉就会一直转圈：既看不到内容，也不知道到底怎么了。
+ */
+const LOAD_TIMEOUT_MS = 12000
+
 const loading = ref(false)
 const detail = ref<PersonaView | null>(null)
 const failed = ref(false)
+/** 递增序号：连续点开多个人时，只认最后一次请求的结果。 */
+let seq = 0
 
 const money = (cents: number) => '¥' + (cents / 100).toFixed(2)
 
 async function load(id: number | null) {
+  const mine = ++seq
   if (!id) {
+    loading.value = false
     detail.value = null
+    failed.value = false
     return
   }
   loading.value = true
   failed.value = false
-  try {
-    detail.value = await getPersona(id)
-  } catch {
-    detail.value = null
-    failed.value = true
-  } finally {
+  let settled = false
+  const timer = setTimeout(() => {
+    if (settled || mine !== seq) return
+    settled = true
     loading.value = false
+    failed.value = true
+  }, LOAD_TIMEOUT_MS)
+  try {
+    const value = await getPersona(id)
+    if (!settled && mine === seq) {
+      detail.value = value
+      failed.value = false
+    }
+  } catch {
+    if (!settled && mine === seq) {
+      detail.value = null
+      failed.value = true
+    }
+  } finally {
+    settled = true
+    clearTimeout(timer)
+    if (mine === seq) loading.value = false
   }
 }
 
@@ -37,7 +64,10 @@ watch(() => props.memberId, load, { immediate: true })
 
 <template>
   <div v-loading="loading" class="persona-detail">
-    <el-empty v-if="failed" description="暂时读不到这位会员的画像" />
+    <el-empty v-if="failed" description="没能读到这位会员的画像" :image-size="84">
+      <p class="hint">可能是网络中断，或后端刚好在重启。重试一次通常就好了。</p>
+      <el-button type="primary" @click="load(props.memberId)">重试</el-button>
+    </el-empty>
     <template v-else-if="detail">
       <div class="head">
         <div>
@@ -110,4 +140,5 @@ watch(() => props.memberId, load, { immediate: true })
 .reason-head strong { width: 30px; text-align: right; color: var(--wb-ink); font-size: 13px; }
 .reason ul { margin: 6px 0 0 50px; padding: 0; color: var(--wb-ink-2); font-size: 12px; line-height: 1.7; }
 .suggestions { margin: 0; padding-left: 18px; color: var(--wb-ink-2); font-size: 13px; line-height: 1.8; }
+.hint { margin: -6px 0 12px; color: var(--wb-ink-3); font-size: 12px; }
 </style>

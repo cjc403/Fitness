@@ -96,8 +96,13 @@ export interface PersonaQuery {
   size?: number
 }
 
-/** request 拦截器已把 AxiosResponse 解包成业务 data，这里只做类型对齐。 */
-const unwrap = <T>(p: Promise<unknown>) => p as unknown as Promise<T>
+/**
+ * request 拦截器返回的是**整个响应信封** `{ code, message, data }`，
+ * 不是 data 本身（项目里其它模块都写 `response.data.items`）。
+ * 所以这里必须真的取 `.data`，只做类型断言的话调用方拿到的是信封，
+ * 字段全是 undefined，模板访问 undefined.length 会直接抛错。
+ */
+const unwrap = <T>(p: Promise<unknown>) => p.then(response => (response as { data: T }).data)
 
 const base = '/v1/persona'
 
