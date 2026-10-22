@@ -60,6 +60,18 @@ const routes: Array<RouteRecordRaw> = [
         meta: { title: '站内消息', requiresAuth: true }
       },
       {
+        path: 'persona',
+        name: 'PersonaCenter',
+        component: () => import('@/views/admin/PersonaCenter.vue'),
+        meta: { title: '会员画像', requiresAuth: true, permissions: ['MEMBER_READ'] }
+      },
+      {
+        path: 'campaigns',
+        name: 'CampaignCenter',
+        component: () => import('@/views/admin/CampaignCenter.vue'),
+        meta: { title: '营销活动', requiresAuth: true, permissions: ['COUPON_READ'] }
+      },
+      {
         path: 'members',
         name: 'Members',
         component: () => import('@/views/admin/MemberList.vue'),
