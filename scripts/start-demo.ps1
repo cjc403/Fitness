@@ -34,10 +34,46 @@ if (-not (Test-Path -LiteralPath $java -PathType Leaf)) {
     $java = (Get-Command java -ErrorAction Stop).Source
 }
 
+# 先看清楚占着端口的是谁，再决定是“已经在跑”还是“需要用户处理”。
+# 只报一句“端口被占”是不负责任的：尤其当占用者就是上一次的演示实例时，
+# 用户根本找不到所谓“那个窗口”。
 $busy = Get-NetTCPConnection -LocalPort 8080, 9091 -State Listen -ErrorAction SilentlyContinue
 if ($busy) {
-    $owners = ($busy | Select-Object -ExpandProperty OwningProcess -Unique) -join ', '
-    Stop-WithMessage "端口 8080/9091 已被占用（PID $owners）。" "演示模式需要独占 8080 和 9091：先关掉正在运行的后端（关闭它的窗口即可），再重试。"
+    $owners = @($busy | Select-Object -ExpandProperty OwningProcess -Unique)
+    $detail = @(foreach ($procId in $owners) {
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue
+        if ($proc) {
+            [pscustomobject]@{
+                Id      = $procId
+                Name    = $proc.Name
+                Command = [string]$proc.CommandLine
+            }
+        }
+    })
+
+    # 占用者全是演示实例：重复双击不该报错，直接把页面打开。
+    $demoOwners = @($detail | Where-Object { $_.Command -match 'fitness-backend-1\.0\.0\.jar' -and $_.Command -match 'profiles\.active=demo' })
+    if ($detail.Count -gt 0 -and $demoOwners.Count -eq $detail.Count) {
+        $ids = ($demoOwners | ForEach-Object { $_.Id }) -join ', '
+        Write-Host ''
+        Write-Host "演示模式已经在运行（PID $ids），不需要重复启动。" -ForegroundColor Green
+        $alreadyFrontend = $null -ne (Get-NetTCPConnection -LocalPort 5173 -State Listen -ErrorAction SilentlyContinue)
+        if ($alreadyFrontend) {
+            Write-Host ' 正在打开 http://localhost:5173/login' -ForegroundColor DarkGray
+            Start-Process 'http://localhost:5173/login'
+        } else {
+            Write-Host ' 前端还没起：另开一个窗口双击 start.bat（它只会启动前端）。' -ForegroundColor Yellow
+        }
+        Write-Host ''
+        exit 0
+    }
+
+    $names = ($detail | ForEach-Object { "PID $($_.Id) ($($_.Name))" }) -join ', '
+    $dailyOwner = @($detail | Where-Object { $_.Command -match 'fitness-backend-1\.0\.0\.jar' })
+    if ($dailyOwner.Count -gt 0) {
+        Stop-WithMessage "日常后端正在运行（$names），占用了 8080/9091。" '先关掉运行日常后端的那个窗口（或在其中按 Ctrl+C），再启动演示模式。'
+    }
+    Stop-WithMessage "端口 8080/9091 被其它程序占用（$names）。" '先结束该程序，再启动演示模式。'
 }
 
 Write-Host ''
