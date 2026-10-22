@@ -2,7 +2,12 @@ package com.gym.fitness.config;
 
 import com.gym.fitness.module.cashshift.entity.CashShiftChannelEntity;
 import com.gym.fitness.module.cashshift.entity.CashShiftEntity;
+import com.gym.fitness.module.campaign.dto.CampaignDtos.AudienceRule;
+import com.gym.fitness.module.campaign.dto.CampaignDtos.CampaignRequest;
+import com.gym.fitness.module.campaign.entity.CampaignEntity;
+import com.gym.fitness.module.campaign.service.CampaignService;
 import com.gym.fitness.module.commercial.entity.SalesOrderEntity;
+import com.gym.fitness.module.coupon.entity.CouponTemplateEntity;
 import com.gym.fitness.module.course.entity.CourseEntity;
 import com.gym.fitness.module.course.entity.CourseScheduleEntity;
 import com.gym.fitness.module.course.entity.RoomEntity;
@@ -12,6 +17,7 @@ import com.gym.fitness.module.lead.entity.LeadTrialEntity;
 import com.gym.fitness.module.lead.entity.SalesLeadEntity;
 import com.gym.fitness.module.member.entity.MemberEntity;
 import com.gym.fitness.module.organization.entity.VenueEntity;
+import com.gym.fitness.security.UserDetailsImpl;
 import com.gym.fitness.module.workout.entity.TrainingPlanEntity;
 import com.gym.fitness.module.workout.entity.TrainingPlanExerciseEntity;
 import com.gym.fitness.module.workout.entity.TrainingSessionEntity;
@@ -24,8 +30,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.annotation.Order;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -45,6 +57,7 @@ import java.util.Random;
  */
 @Component
 @Profile("demo")
+@Order(30)
 @RequiredArgsConstructor
 public class DemoOperationsSeeder implements ApplicationRunner {
 
@@ -53,6 +66,9 @@ public class DemoOperationsSeeder implements ApplicationRunner {
 
     @PersistenceContext
     private EntityManager em;
+
+    private final CampaignService campaignService;
+    private final PlatformTransactionManager txManager;
 
     private final Random rnd = new Random(20261023L);
 
@@ -83,10 +99,11 @@ public class DemoOperationsSeeder implements ApplicationRunner {
         int shifts = ensureShifts(venue, receptionId, managerId);
         int plans = ensurePlans(venue, coachId);
         int schedules = ensureUpcomingSchedules(venue, coachId, managerId);
+        int campaigns = ensureCampaigns(venue, managerId);
 
         if (rooms + leads + shifts + plans > 0) {
-            log.info("[demo-ops] 完成：教室 {} / 潜客 {} / 交班 {} / 训练计划 {} / 新课表 {}",
-                    rooms, leads, shifts, plans, schedules);
+            log.info("[demo-ops] 完成：教室 {} / 潜客 {} / 交班 {} / 训练计划 {} / 新课表 {} / 活动 {}",
+                    rooms, leads, shifts, plans, schedules, campaigns);
         } else {
             log.info("[demo-ops] 演示店运营数据已存在，跳过");
         }
@@ -638,6 +655,147 @@ public class DemoOperationsSeeder implements ApplicationRunner {
         }
         em.flush();
         return fixed;
+    }
+
+    /* ==================== 营销活动（画像选人 → 发券 → 复盘） ==================== */
+
+    /**
+     * 演示活动：一条已发放（能看发放名单和复盘）、一条草稿（现场演示「开始 → 发放」）、
+     * 一条已结束（能看筛选里的历史状态）。全部走 {@link CampaignService} 的真实校验，
+     * 所以券模板是一活动一张、人群是当场算的，不会出现"演示数据跑不通流程"的尴尬。
+     */
+    private int ensureCampaigns(VenueEntity venue, Long managerId) {
+        Long existing = em.createQuery("select count(c) from CampaignEntity c where c.venueId = :v", Long.class)
+                .setParameter("v", venue.getId()).getSingleResult();
+        if (existing != null && existing > 0) return 0;
+        if (managerId == null) return 0;
+
+        // 发券走的是真实业务链路（CouponService 会校验门店上下文），
+        // 所以种子里必须先把"登录身份"摆上，否则会报「缺少门店上下文」。
+        Long venueId = venue.getId();
+        Long operatorId = managerId;
+        TransactionTemplate tt = new TransactionTemplate(txManager);
+        tt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        try {
+            return tt.execute(status -> {
+                SecurityContextHolder.getContext().setAuthentication(
+                        new UsernamePasswordAuthenticationToken(
+                                managerPrincipal(operatorId, venueId), null, List.of()));
+                try {
+                    return seedCampaigns(venueId, operatorId);
+                } finally {
+                    SecurityContextHolder.clearContext();
+                }
+            });
+        } catch (RuntimeException e) {
+            // 独立事务：活动种子失败最多是没有活动，不能把整个启动拖垮
+            log.warn("[demo-ops] 活动演示数据生成失败，已跳过：{}", e.getMessage());
+            return 0;
+        }
+    }
+
+    private int seedCampaigns(Long venueId, Long operatorId) {
+        LocalDateTime now = LocalDateTime.now();
+        Long discount = couponTemplateId(venueId, "续费九折券");
+        Long fullReduction = couponTemplateId(venueId, "新客首课立减 20 元");
+        if (discount == null || fullReduction == null) {
+            log.info("[demo-ops] 演示店缺券模板，跳过活动演示数据");
+            return 0;
+        }
+        Long referralCoupon = createCouponTemplate(venueId, operatorId, "转介绍体验券", "FULL_REDUCTION", 0L, 3000L, null);
+
+        // 1) 进行中且已发放：沉睡会员唤醒（未到店 ≥ 30 天）
+        Long wake = createCampaign(venueId, operatorId, "沉睡会员唤醒计划", "CUSTOM",
+                now.minusDays(7), now.plusDays(7), new AudienceRule(null, null, null, 30, null), discount);
+        if (wake != null) {
+            activateAndIssue(wake, venueId, "沉睡会员唤醒计划", new AudienceRule(null, null, null, 30, null), false);
+        }
+
+        // 2) 草稿：留给现场演示「确认人群 → 开始活动 → 发券」
+        createCampaign(venueId, operatorId, "高价值会员感恩回馈", "ANNIVERSARY",
+                now.minusDays(1), now.plusDays(30), new AudienceRule(null, 70, null, null, null), fullReduction);
+
+        // 3) 已结束：历史活动也要能看到，不然状态筛选只有两项
+        Long referral = createCampaign(venueId, operatorId, "老带新转介绍月", "REFERRAL",
+                now.minusDays(40), now.plusDays(5),
+                new AudienceRule("STABLE", null, null, null, null), referralCoupon);
+        if (referral != null) {
+            activateAndIssue(referral, venueId, "老带新转介绍月", new AudienceRule("STABLE", null, null, null, null), true);
+        }
+
+        em.flush();
+        return 3;
+    }
+
+    /** 演示用的登录身份：店长、门店 = 演示店。只为让服务层的门店校验通过。 */
+    private UserDetailsImpl managerPrincipal(Long userId, Long venueId) {
+        UserDetailsImpl u = new UserDetailsImpl();
+        u.setId(userId);
+        u.setUsername("demo_manager");
+        u.setRole("MANAGER");
+        u.setOrganizationId(venueId);
+        u.setEnabled(true);
+        return u;
+    }
+
+    /**
+     * 开始并发放（可选再结束）。
+     *
+     * <p>先自己预览一遍人数再决定动不动手：一旦让服务层抛异常，事务会被标记成
+     * rollback-only，即使这里 catch 住，提交时照样抛 UnexpectedRollbackException
+     * 把整个启动拖垮。所以宁可提前判断，也不要靠 try/catch 兜。</p>
+     */
+    private void activateAndIssue(Long id, Long venueId, String name, AudienceRule rule, boolean thenEnd) {
+        long matched = campaignService.preview(venueId, rule).matched();
+        if (matched == 0) {
+            log.warn("[demo-ops] 活动「{}」当前人群为 0，保留为草稿", name);
+            return;
+        }
+        campaignService.activate(id, venueId);
+        var result = campaignService.issue(id, venueId);
+        if (thenEnd) campaignService.end(id, venueId);
+        log.info("[demo-ops] 活动「{}」已发放{}：{}", name, thenEnd ? "并结束" : "", result.message());
+    }
+
+    private Long createCampaign(Long venueId, Long operatorId, String name, String type,
+                                LocalDateTime startAt, LocalDateTime endAt,
+                                AudienceRule rule, Long couponTemplateId) {
+        // 不在这里 try/catch：异常会把事务标记成 rollback-only，兜住反而更糟。
+        // 真失败时由 ensureCampaigns 整体回滚（= 没有活动演示数据），不影响启动。
+        var view = campaignService.create(venueId, operatorId,
+                new CampaignRequest(name, type, startAt, endAt, rule, couponTemplateId));
+        return view.id();
+    }
+
+    private Long couponTemplateId(Long venueId, String name) {
+        List<Long> ids = em.createQuery(
+                        "select t.id from CouponTemplateEntity t where t.venueId = :v and t.name = :n", Long.class)
+                .setParameter("v", venueId).setParameter("n", name).setMaxResults(1).getResultList();
+        return ids.isEmpty() ? null : ids.get(0);
+    }
+
+    private Long createCouponTemplate(Long venueId, Long operatorId, String name, String type,
+                                      Long thresholdCents, Long discountCents, BigDecimal rate) {
+        Long found = couponTemplateId(venueId, name);
+        if (found != null) return found;
+        LocalDate today = LocalDate.now();
+        CouponTemplateEntity t = new CouponTemplateEntity();
+        t.setVenueId(venueId);
+        t.setName(name);
+        t.setCouponType(type);
+        t.setThresholdCents(thresholdCents);
+        t.setDiscountCents(discountCents);
+        t.setDiscountRate(rate);
+        t.setTotalQuantity(0);
+        t.setIssuedQuantity(0);
+        t.setValidFrom(today);
+        t.setValidUntil(today.plusDays(90));
+        t.setStatus("ACTIVE");
+        t.setNote("演示数据");
+        t.setCreatedBy(operatorId);
+        em.persist(t);
+        em.flush();
+        return t.getId();
     }
 
     /* ==================== 辅助 ==================== */

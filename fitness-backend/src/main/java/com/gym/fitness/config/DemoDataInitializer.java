@@ -94,9 +94,12 @@ public class DemoDataInitializer implements ApplicationRunner {
 
     private SysUserEntity ensureUser(String username, String realName, String email,
                                      RoleEntity role, VenueEntity venue, boolean coach) {
-        SysUserEntity user = users.findByUsername(username).orElseGet(SysUserEntity::new);
+        SysUserEntity existing = users.findByUsername(username).orElse(null);
+        SysUserEntity user = existing != null ? existing : new SysUserEntity();
         user.setUsername(username);
-        user.setPasswordHash(passwordEncoder.encode("password"));
+        // 只有新建账号才设置初始口令。演示种子每次启动都会跑一遍，若无条件重写哈希，
+        // 会把管理员自己改过的口令（如 FitChain@2026!）悄悄冲回 "password"。
+        if (existing == null) user.setPasswordHash(passwordEncoder.encode("password"));
         user.setRealName(realName);
         user.setEmail(email);
         user.setRoleId(role.getId());
