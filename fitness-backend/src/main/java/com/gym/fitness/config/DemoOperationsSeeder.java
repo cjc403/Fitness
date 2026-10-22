@@ -1,0 +1,656 @@
+package com.gym.fitness.config;
+
+import com.gym.fitness.module.cashshift.entity.CashShiftChannelEntity;
+import com.gym.fitness.module.cashshift.entity.CashShiftEntity;
+import com.gym.fitness.module.commercial.entity.SalesOrderEntity;
+import com.gym.fitness.module.course.entity.CourseEntity;
+import com.gym.fitness.module.course.entity.CourseScheduleEntity;
+import com.gym.fitness.module.course.entity.RoomEntity;
+import com.gym.fitness.module.commercial.entity.PaymentTransactionEntity;
+import com.gym.fitness.module.lead.entity.LeadEventEntity;
+import com.gym.fitness.module.lead.entity.LeadTrialEntity;
+import com.gym.fitness.module.lead.entity.SalesLeadEntity;
+import com.gym.fitness.module.member.entity.MemberEntity;
+import com.gym.fitness.module.organization.entity.VenueEntity;
+import com.gym.fitness.module.workout.entity.TrainingPlanEntity;
+import com.gym.fitness.module.workout.entity.TrainingPlanExerciseEntity;
+import com.gym.fitness.module.workout.entity.TrainingSessionEntity;
+import com.gym.fitness.module.workout.entity.TrainingSessionExerciseEntity;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.context.annotation.Profile;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+
+/**
+ * 运营流程演示数据：潜客与体验课、交班与日结、训练计划、教室（周课表要用）。
+ *
+ * <p>和 {@link DemoPersonaSeeder} 分工：那个负责会员、画像、排课这类“人”的数据，
+ * 这个负责“流程”——顾问怎么跟、前台怎么交班、教练怎么记计划。</p>
+ *
+ * <p><b>每个模块各自判断是否已有数据</b>，所以可以单独补跑：
+ * 演示店已经存在时不会再造会员，但缺哪个模块就补哪个。</p>
+ */
+@Component
+@Profile("demo")
+@RequiredArgsConstructor
+public class DemoOperationsSeeder implements ApplicationRunner {
+
+    private static final Logger log = LoggerFactory.getLogger(DemoOperationsSeeder.class);
+    private static final String VENUE_CODE = "DEMO-VENUE";
+
+    @PersistenceContext
+    private EntityManager em;
+
+    private final Random rnd = new Random(20261023L);
+
+    private static final String[] SURNAMES = {"赵", "钱", "孙", "李", "周", "吴", "郑", "王", "冯", "陈",
+            "褚", "卫", "蒋", "沈", "韩", "杨", "朱", "秦", "尤", "许"};
+    private static final String[] GIVEN = {"一诺", "子墨", "思彤", "嘉禾", "书瑶", "彦祖", "晨曦", "若雪",
+            "沐辰", "梓涵", "雨泽", "嘉怡", "文博", "静姝", "泽宇", "雅涵"};
+
+    @Override
+    @Transactional
+    public void run(ApplicationArguments args) {
+        VenueEntity venue = demoVenue();
+        if (venue == null) {
+            log.info("[demo-ops] 还没有演示店，先跑 DemoPersonaSeeder（本类跳过）");
+            return;
+        }
+        Long coachId = userId("demo_coach");
+        Long salesId = userId("demo_sales");
+        Long receptionId = userId("demo_reception");
+        Long managerId = userId("demo_manager");
+        if (coachId == null || salesId == null) {
+            log.info("[demo-ops] 演示店账号缺失，跳过运营数据");
+            return;
+        }
+
+        int rooms = ensureRooms(venue) + alignPrivateRoom(venue);
+        int leads = ensureLeads(venue, salesId) + repairConvertedLeads(venue);
+        int shifts = ensureShifts(venue, receptionId, managerId);
+        int plans = ensurePlans(venue, coachId);
+        int schedules = ensureUpcomingSchedules(venue, coachId, managerId);
+
+        if (rooms + leads + shifts + plans > 0) {
+            log.info("[demo-ops] 完成：教室 {} / 潜客 {} / 交班 {} / 训练计划 {} / 新课表 {}",
+                    rooms, leads, shifts, plans, schedules);
+        } else {
+            log.info("[demo-ops] 演示店运营数据已存在，跳过");
+        }
+    }
+
+    /* ==================== 教室（周课表按教室分组） ==================== */
+
+    private int ensureRooms(VenueEntity venue) {
+        Long existing = em.createQuery("select count(r) from RoomEntity r where r.venueId = :v", Long.class)
+                .setParameter("v", venue.getId()).getSingleResult();
+        if (existing != null && existing > 0) return 0;
+
+        Long studioA = room(venue, "操课房 A", 20);
+        Long studioB = room(venue, "操课房 B", 16);
+        Long privateRoom = room(venue, "私教区", 1);
+
+        // 已有排课先挂教室，否则周课表按教室看是空的
+        List<Long> privateCourses = em.createQuery(
+                        "select c.id from CourseEntity c where c.venueId = :v and c.type = 'PRIVATE'", Long.class)
+                .setParameter("v", venue.getId()).getResultList();
+        for (CourseScheduleEntity s : em.createQuery(
+                        "select s from CourseScheduleEntity s where s.venueId = :v and s.roomId is null",
+                        CourseScheduleEntity.class)
+                .setParameter("v", venue.getId()).getResultList()) {
+            boolean priv = s.getCourseId() != null && privateCourses.contains(s.getCourseId());
+            s.setRoomId(priv ? privateRoom : (s.getId() % 2 == 0 ? studioA : studioB));
+        }
+        em.flush();
+        return 3;
+    }
+
+    /** 私教课的教室一律指向私教区；已排好的历史数据也顺手纠正（幂等）。 */
+    private int alignPrivateRoom(VenueEntity venue) {
+        int changed = em.createNativeQuery(
+                        "update course_schedule set room_id = (select id from room where venue_id = :v and name = '私教区')"
+                                + " where venue_id = :v and course_id in (select id from course where venue_id = :v and type = 'PRIVATE')"
+                                + " and room_id <> (select id from room where venue_id = :v and name = '私教区')")
+                .setParameter("v", venue.getId()).executeUpdate();
+        return changed > 0 ? 1 : 0;
+    }
+
+    private Long room(VenueEntity venue, String name, int capacity) {
+        RoomEntity r = new RoomEntity();
+        r.setVenueId(venue.getId());
+        r.setName(name);
+        r.setCapacity(capacity);
+        r.setStatus("ACTIVE");
+        r.setNote("演示数据");
+        em.persist(r);
+        em.flush();
+        return r.getId();
+    }
+
+    /* ==================== 潜客与体验课 ==================== */
+
+    private int ensureLeads(VenueEntity venue, Long salesId) {
+        Long existing = em.createQuery("select count(l) from SalesLeadEntity l where l.venueId = :v", Long.class)
+                .setParameter("v", venue.getId()).getSingleResult();
+        if (existing != null && existing > 0) return 0;
+
+        List<MemberEntity> members = em.createQuery(
+                        "select m from MemberEntity m where m.venueId = :v order by m.id", MemberEntity.class)
+                .setParameter("v", venue.getId()).setMaxResults(40).getResultList();
+        List<SalesOrderEntity> paidOrders = em.createQuery(
+                        "select o from SalesOrderEntity o where o.venueId = :v and o.status in ('PAID','PARTIALLY_REFUNDED') order by o.id",
+                        SalesOrderEntity.class)
+                .setParameter("v", venue.getId()).setMaxResults(60).getResultList();
+
+        LocalDateTime now = LocalDateTime.now();
+        // 六个阶段都要有人，工作台的每个筛选/指标才有内容
+        String[] stages = {"CONSULTING", "CONSULTING", "CONSULTING", "CONSULTING", "CONSULTING", "CONSULTING",
+                "VISITED", "VISITED", "VISITED", "VISITED",
+                "TRIAL_BOOKED", "TRIAL_BOOKED", "TRIAL_BOOKED",
+                "TRIAL_COMPLETED", "TRIAL_COMPLETED", "TRIAL_COMPLETED", "TRIAL_COMPLETED",
+                "LOST", "LOST", "LOST",
+                "CONVERTED", "CONVERTED", "CONVERTED", "CONVERTED"};
+        String[] sources = {"WALK_IN", "REFERRAL", "DOUYIN", "WECHAT", "OTHER"};
+        String[] intents = {"HIGH", "MEDIUM", "LOW"};
+
+        int created = 0;
+        int converted = 0;
+        for (int i = 0; i < stages.length; i++) {
+            String stage = stages[i];
+            LocalDateTime createdAt = now.minusDays(2 + (i * 3) % 40).minusHours(i % 9);
+
+            SalesLeadEntity lead = new SalesLeadEntity();
+            lead.setVersion(0L);
+            lead.setName(SURNAMES[i % SURNAMES.length] + GIVEN[(i * 5) % GIVEN.length]);
+            lead.setPhone("1990" + String.format("%07d", 3000 + i));
+            lead.setSource(sources[i % sources.length]);
+            lead.setIntent(intents[i % intents.length]);
+            lead.setOwnerId(salesId);
+            lead.setVenueId(venue.getId());
+            lead.setStage(stage);
+            lead.setNote("演示潜客：" + noteFor(stage));
+            lead.setCreatedAt(createdAt);
+            lead.setUpdatedAt(createdAt);
+
+            if (List.of("VISITED", "TRIAL_BOOKED", "TRIAL_COMPLETED", "CONVERTED").contains(stage)) {
+                lead.setVisitedAt(createdAt.plusDays(1));
+            }
+            if ("TRIAL_COMPLETED".equals(stage) || "CONVERTED".equals(stage)) {
+                lead.setTrialCompletedAt(createdAt.plusDays(2));
+            }
+            // 待跟进：一部分今天到期、一部分已逾期、其余排到未来——工作台的三个筛选都有数据
+            if (List.of("CONSULTING", "VISITED", "TRIAL_COMPLETED").contains(stage)) {
+                if (i % 3 == 0) lead.setNextFollowAt(now.minusDays(1 + i % 4));       // 逾期
+                else if (i % 3 == 1) lead.setNextFollowAt(now.withHour(15).withMinute(0)); // 今天
+                else lead.setNextFollowAt(now.plusDays(1 + i % 5));
+            }
+
+            if ("CONVERTED".equals(stage) && !paidOrders.isEmpty()) {
+                SalesOrderEntity order = paidOrders.get(converted % paidOrders.size());
+                converted++;
+                lead.setConvertedOrderId(order.getId());
+                lead.setConvertedMemberId(order.getMemberId());
+                lead.setConvertedAt(createdAt.plusDays(3));
+                lead.setNextFollowAt(null);
+            }
+            em.persist(lead);
+            em.flush();
+            created++;
+
+            followUp(lead, salesId, createdAt, stage);
+            if ("TRIAL_BOOKED".equals(stage)) {
+                // 每个潜客只能有一条待上体验课（uk_lead_trial_pending），这里一人一条
+                LocalDateTime slot = i == 10
+                        ? now.withHour(19).withMinute(0)                       // 今天这一场，工作台"今日体验"有数
+                        : now.plusDays(1 + i % 3).withHour(10 + i % 8).withMinute(0);
+                trial(venue, lead, salesId, slot, "BOOKED", null);
+            }
+            if ("TRIAL_COMPLETED".equals(stage) || "CONVERTED".equals(stage)) {
+                trial(venue, lead, salesId, createdAt.plusDays(2).withHour(10 + i % 8).withMinute(0), "ATTENDED",
+                        "体验后反馈：场地干净、教练讲解细，主要顾虑是价格，已加微信继续跟。");
+            }
+        }
+
+        return created;
+    }
+
+    private String noteFor(String stage) {
+        return switch (stage) {
+            case "CONSULTING" -> "线上咨询价格与私教安排，约到店看环境";
+            case "VISITED" -> "到店参观过，对团课表感兴趣，等排班";
+            case "TRIAL_BOOKED" -> "已约体验课，提醒带运动鞋";
+            case "TRIAL_COMPLETED" -> "体验课已上完，认可教练，等价格方案";
+            case "LOST" -> "预算不合适，暂不跟进，三个月后再联系";
+            default -> "已开卡成为会员";
+        };
+    }
+
+    private void followUp(SalesLeadEntity lead, Long actorId, LocalDateTime base, String stage) {
+        // 事件类型受 lead_event_type_check 约束：只有 CREATED/PROFILE/FOLLOW_UP/TRIAL_BOOKED/TRIAL_RESULT/CONVERTED
+        int rounds = "CONSULTING".equals(stage) ? 2 : 3;
+        for (int i = 0; i < rounds; i++) {
+            LeadEventEntity e = new LeadEventEntity();
+            e.setLeadId(lead.getId());
+            e.setActorId(actorId);
+            e.setActorName("演示顾问");
+            e.setType("FOLLOW_UP");
+            e.setContent(switch (i % 3) {
+                case 0 -> "电话沟通过一次，问了下价格和上课时间，说先考虑。";
+                case 1 -> "微信发了课表和体验课介绍，对方已读，约周末过来看看。";
+                default -> "到店参观，重点看了操课房和私教区，对教练资历比较在意。";
+            });
+            e.setOutcome(switch (i % 3) {
+                case 0 -> "CONTACTED";
+                case 1 -> "INTERESTED";
+                default -> "VISITED";
+            });
+            e.setNextFollowAt(lead.getNextFollowAt());
+            e.setRequestKey("demo-lead-" + lead.getId() + "-" + i);
+            e.setRequestFingerprint(String.format("%064d", lead.getId() * 10 + i));
+            e.setCreatedAt(base.plusDays(i + 1L));
+            em.persist(e);
+        }
+    }
+
+    private void trial(VenueEntity venue, SalesLeadEntity lead, Long hostId, LocalDateTime start,
+                       String status, String resultNote) {
+        LeadTrialEntity t = new LeadTrialEntity();
+        t.setLeadId(lead.getId());
+        t.setVenueId(venue.getId());
+        t.setHostId(hostId);
+        t.setHostName("演示顾问");
+        t.setStartsAt(start);
+        t.setEndsAt(start.plusMinutes(60));
+        t.setContent("体测 + 私教体验课（体态评估、基础力量测试）");
+        t.setStatus(status);
+        t.setResultNote(resultNote);
+        if ("ATTENDED".equals(status)) t.setRecordedAt(start.plusHours(2));
+        t.setCreatedAt(start.minusDays(1));
+        em.persist(t);
+    }
+
+    /* ==================== 交班与日结 ==================== */
+
+    private int ensureShifts(VenueEntity venue, Long receptionId, Long managerId) {
+        Long existing = em.createQuery("select count(s) from CashShiftEntity s where s.venueId = :v", Long.class)
+                .setParameter("v", venue.getId()).getSingleResult();
+        if (existing != null && existing > 0) return 0;
+
+        LocalDate today = LocalDate.now();
+        // baseline_payment_id 非空：取当前最大流水，表示"这之前的历史不再计入本班"
+        long baseline = em.createQuery("select coalesce(max(p.id), 0) from PaymentTransactionEntity p", Long.class)
+                .getSingleResult();
+        int made = 0;
+        // 过去三天：已提交、店长已复核，其中一天留一点现金差异（演示"差异说明"）
+        for (int daysAgo = 3; daysAgo >= 1; daysAgo--) {
+            LocalDate businessDate = today.minusDays(daysAgo);
+            CashShiftEntity s = new CashShiftEntity();
+            s.setVenueId(venue.getId());
+            s.setShiftNo("CS-DEMO-" + businessDate);
+            s.setBusinessDate(businessDate);
+            s.setStatus("APPROVED");
+            s.setVersion(2L);
+            s.setOpenedBy(receptionId);
+            s.setOpenedAt(businessDate.atTime(9, 0));
+            s.setSubmittedBy(receptionId);
+            s.setClosedAt(businessDate.atTime(21, 30));
+            s.setReviewedBy(managerId);
+            s.setReviewedAt(businessDate.atTime(22, 0));
+            s.setNote("演示班次");
+            s.setBaselinePaymentId(baseline);
+            s.setOpeningPaymentId(baseline);
+            s.setHandoverNote("钥匙、门禁卡已交接，器械归位完成");
+
+            long cash = (28 + rnd.nextInt(12)) * 10000L;      // 2800 ~ 3900 元
+            long wechat = (36 + rnd.nextInt(20)) * 10000L;
+            long alipay = (20 + rnd.nextInt(14)) * 10000L;
+            long card = (46 + rnd.nextInt(24)) * 10000L;
+            long refund = daysAgo == 2 ? 68000L : 0L;
+            long cashActual = daysAgo == 3 ? cash - 5000L : cash;  // 有一天现金短款 50 元
+            if (daysAgo == 3) s.setDifferenceReason("现金短款 50 元，监控回看为找零差错，已由当班前台补足");
+
+            long system = cash + wechat + alipay + card;
+            s.setSystemReceipts(system);
+            s.setSystemRefunds(refund);
+            s.setActualReceipts(system - 5000L * (daysAgo == 3 ? 1 : 0));
+            s.setActualRefunds(refund);
+            em.persist(s);
+            em.flush();
+
+            channel(s, "CASH", cash, 0L, cashActual, 0L);
+            channel(s, "WECHAT", wechat, refund, wechat, refund);
+            channel(s, "ALIPAY", alipay, 0L, alipay, 0L);
+            channel(s, "CARD", card, 0L, card, 0L);
+            made++;
+        }
+
+        // 今天：一个进行中的班次，演示现场可以点"交班"
+        CashShiftEntity open = new CashShiftEntity();
+        open.setVenueId(venue.getId());
+        open.setActiveVenueId(venue.getId());
+        open.setShiftNo("CS-DEMO-" + today);
+        open.setBusinessDate(today);
+        open.setStatus("OPEN");
+        open.setVersion(0L);
+        open.setOpenedBy(receptionId);
+        open.setOpenedAt(today.atTime(9, 0));
+        open.setNote("今日早班（演示）");
+        open.setBaselinePaymentId(baseline);
+        open.setOpeningPaymentId(baseline);
+        open.setSystemReceipts(0L);
+        open.setSystemRefunds(0L);
+        em.persist(open);
+        made++;
+        em.flush();
+        return made;
+    }
+
+    private void channel(CashShiftEntity shift, String channel, long systemReceipts, long systemRefunds,
+                         long actualReceipts, long actualRefunds) {
+        CashShiftChannelEntity c = new CashShiftChannelEntity();
+        c.setShiftId(shift.getId());
+        c.setChannel(channel);
+        c.setSystemReceipts(systemReceipts);
+        c.setSystemRefunds(systemRefunds);
+        c.setActualReceipts(actualReceipts);
+        c.setActualRefunds(actualRefunds);
+        em.persist(c);
+    }
+
+    /* ==================== 训练计划 ==================== */
+
+    private int ensurePlans(VenueEntity venue, Long coachId) {
+        Long existing = em.createQuery("select count(p) from TrainingPlanEntity p where p.venueId = :v", Long.class)
+                .setParameter("v", venue.getId()).getSingleResult();
+        if (existing != null && existing > 0) return 0;
+
+        List<MemberEntity> members = em.createQuery(
+                        "select m from MemberEntity m where m.venueId = :v and m.status = 'ACTIVE' order by m.id",
+                        MemberEntity.class)
+                .setParameter("v", venue.getId()).setMaxResults(12).getResultList();
+        if (members.isEmpty()) return 0;
+
+        String[][] templates = {
+                {"减脂 12 周", "FAT_LOSS"},
+                {"增肌基础期", "MUSCLE_GAIN"},
+                {"体态改善", "POSTURE"},
+                {"体能提升", "ENDURANCE"}
+        };
+        int made = 0;
+        for (int i = 0; i < members.size(); i++) {
+            MemberEntity m = members.get(i);
+            String[] tpl = templates[i % templates.length];
+            // 10 份生效中、1 份草稿、1 份已归档：列表的四个指标都有数
+            String status = i >= 10 ? (i == 10 ? "DRAFT" : "ARCHIVED") : "ACTIVE";
+            LocalDate start = LocalDate.now().minusWeeks(2 + i % 6);
+
+            TrainingPlanEntity p = new TrainingPlanEntity();
+            p.setMemberId(m.getId());
+            p.setCoachId(coachId);
+            p.setVenueId(venue.getId());
+            p.setTitle(tpl[0]);
+            p.setGoal(tpl[1]);
+            p.setStartDate(start);
+            p.setEndDate(start.plusWeeks(8));
+            p.setNote("每周固定两次，注意膝踝热身；饮食按教练给的清单执行。");
+            p.setStatus(status);
+            p.setVersion(1L);
+            p.setActiveMemberKey("ACTIVE".equals(status) ? venue.getId() + "/" + m.getId() : null);
+            p.setCreatedAt(start.atTime(10, 0));
+            p.setUpdatedAt(start.atTime(10, 0));
+            em.persist(p);
+            em.flush();
+            made++;
+
+            List<TrainingPlanExerciseEntity> exercises = exercises(p, tpl[1]);
+            if (!"DRAFT".equals(status)) {
+                sessions(p, exercises, coachId, start, i);
+            }
+        }
+        return made;
+    }
+
+    private List<TrainingPlanExerciseEntity> exercises(TrainingPlanEntity plan, String goal) {
+        String[][] defs = switch (goal) {
+            case "MUSCLE_GAIN" -> new String[][]{
+                    {"杠铃深蹲", "STRENGTH", "4", "8", "40"},
+                    {"卧推", "STRENGTH", "4", "8", "35"},
+                    {"硬拉", "STRENGTH", "3", "6", "50"},
+                    {"有氧放松", "DURATION", null, null, null, "20"}};
+            case "POSTURE" -> new String[][]{
+                    {"猫牛式", "DURATION", null, null, null, "10"},
+                    {"死虫式核心", "STRENGTH", "3", "12", "0"},
+                    {"面拉（改善圆肩）", "STRENGTH", "3", "15", "12"},
+                    {"泡沫轴放松", "DURATION", null, null, null, "15"}};
+            case "ENDURANCE" -> new String[][]{
+                    {"跑步机热身", "DURATION", null, null, null, "10"},
+                    {"划船机间歇", "DURATION", null, null, null, "25"},
+                    {"壶铃摆荡", "STRENGTH", "4", "15", "16"},
+                    {"拉伸", "DURATION", null, null, null, "10"}};
+            default -> new String[][]{
+                    {"高抬腿热身", "DURATION", null, null, null, "8"},
+                    {"哑铃卧推", "STRENGTH", "3", "12", "14"},
+                    {"坐姿划船", "STRENGTH", "3", "12", "25"},
+                    {"爬坡快走", "DURATION", null, null, null, "20"}};
+        };
+
+        List<TrainingPlanExerciseEntity> out = new ArrayList<>();
+        int position = 0;
+        for (String[] d : defs) {
+            TrainingPlanExerciseEntity e = new TrainingPlanExerciseEntity();
+            e.setPlanId(plan.getId());
+            e.setPosition(++position);
+            e.setName(d[0]);
+            e.setMode(d[1]);
+            if ("STRENGTH".equals(d[1])) {
+                e.setSets(Integer.valueOf(d[2]));
+                e.setReps(Integer.valueOf(d[3]));
+                e.setWeightKg(new BigDecimal(d[4]));
+            } else {
+                e.setMinutes(Integer.valueOf(d[5]));
+            }
+            em.persist(e);
+            out.add(e);
+        }
+        em.flush();
+        return out;
+    }
+
+    private void sessions(TrainingPlanEntity plan, List<TrainingPlanExerciseEntity> exercises,
+                          Long coachId, LocalDate start, int seed) {
+        // 每份计划 2~4 次已完成训练，进度条和"最近训练"才有东西可看
+        int count = 2 + seed % 3;
+        for (int n = 0; n < count; n++) {
+            LocalDate performed = start.plusDays(3L + n * 7L);
+            if (performed.isAfter(LocalDate.now())) break;
+
+            TrainingSessionEntity s = new TrainingSessionEntity();
+            s.setPlanId(plan.getId());
+            s.setVersion(1L);
+            s.setPerformedOn(performed);
+            s.setDurationMinutes(55 + rnd.nextInt(20));
+            s.setEffort(6 + rnd.nextInt(4));
+            s.setNote("第 " + (n + 1) + " 次课，状态不错");
+            s.setStatus("COMPLETED");
+            s.setCoachName("演示教练");
+            s.setCreatedAt(performed.atTime(20, 0));
+            s.setFeedbackRating(n == 0 ? 5 : 4);
+            s.setFeedbackContent(n == 0 ? "教练很耐心，动作纠正细。" : "强度合适，第二天腿有点酸。");
+            em.persist(s);
+            em.flush();
+
+            int position = 0;
+            for (TrainingPlanExerciseEntity e : exercises) {
+                TrainingSessionExerciseEntity se = new TrainingSessionExerciseEntity();
+                se.setSessionId(s.getId());
+                se.setExerciseId(e.getId());
+                se.setPosition(++position);
+                se.setName(e.getName());
+                se.setMode(e.getMode());
+                se.setTargetSets(e.getSets());
+                se.setTargetReps(e.getReps());
+                se.setTargetWeightKg(e.getWeightKg());
+                se.setTargetMinutes(e.getMinutes());
+                se.setStatus("DONE");
+                if ("STRENGTH".equals(e.getMode())) {
+                    se.setSets(e.getSets());
+                    se.setReps(e.getReps());
+                    se.setWeightKg(e.getWeightKg());
+                } else {
+                    se.setMinutes(e.getMinutes());
+                }
+                em.persist(se);
+            }
+            em.flush();
+        }
+    }
+
+    /* ==================== 本周 / 下周课表 ==================== */
+
+    /**
+     * 演示店原有的排课都排在过去了（用来造签到历史），周课表按本周看就是空的。
+     * 这里补两周的课，让「按教室 / 按教练」两个视角都有东西可看。
+     */
+    private int ensureUpcomingSchedules(VenueEntity venue, Long coachId, Long operatorId) {
+        LocalDate today = LocalDate.now();
+        // 只看"还没上的课"：历史排课有 170 条，用它判断会永远跳过
+        Long existing = em.createQuery(
+                        "select count(s) from CourseScheduleEntity s where s.venueId = :v and s.scheduledStartTime >= :from",
+                        Long.class)
+                .setParameter("v", venue.getId())
+                .setParameter("from", LocalDateTime.now()).getSingleResult();
+        if (existing != null && existing > 20) return 0;
+
+        List<CourseEntity> courses = em.createQuery(
+                        "select c from CourseEntity c where c.venueId = :v order by c.id", CourseEntity.class)
+                .setParameter("v", venue.getId()).getResultList();
+        List<RoomEntity> rooms = em.createQuery(
+                        "select r from RoomEntity r where r.venueId = :v order by r.id", RoomEntity.class)
+                .setParameter("v", venue.getId()).getResultList();
+        if (courses.isEmpty() || rooms.isEmpty()) return 0;
+
+        Long studioA = rooms.get(0).getId();
+        Long studioB = rooms.size() > 1 ? rooms.get(1).getId() : studioA;
+        Long privateRoom = rooms.size() > 2 ? rooms.get(2).getId() : studioA;
+
+        // 每天四个固定档：上午团课 / 午间团课 / 晚间团课 / 晚间私教
+        int[][] slots = {{9, 30}, {12, 30}, {19, 0}, {20, 0}};
+        int made = 0;
+        for (int day = 0; day < 14; day++) {
+            LocalDate date = today.plusDays(day);
+            for (int s = 0; s < slots.length; s++) {
+                boolean privSlot = s == 3;
+                CourseEntity course = courses.get((day * 3 + s) % courses.size());
+                if (privSlot) {
+                    course = courses.stream().filter(c -> "PRIVATE".equals(c.getType())).findFirst().orElse(course);
+                }
+                // 私教课无论落在哪个档，都排私教区——不然一对一体态评估会出现在 16 人的团课房
+                boolean priv = privSlot || "PRIVATE".equals(course.getType());
+                LocalDateTime start = date.atTime(slots[s][0], slots[s][1]);
+                if (start.isBefore(LocalDateTime.now())) continue;
+
+                CourseScheduleEntity sc = new CourseScheduleEntity();
+                sc.setCourseId(course.getId());
+                sc.setRoomId(priv ? privateRoom : (s % 2 == 0 ? studioA : studioB));
+                sc.setCoachId(coachId);
+                sc.setCoachName("演示教练");
+                sc.setVenueId(venue.getId());
+                sc.setScheduledStartTime(start);
+                sc.setScheduledEndTime(start.plusMinutes(60));
+                int max = priv ? 1 : 16;
+                sc.setMaxStudents(max);
+                // 留一些空位、也造一些"快满"的课，占用率才有区分
+                sc.setEnrolledCount(priv ? 0 : Math.min(max, (day + s) % 12));
+                sc.setStatus("SCHEDULED");
+                sc.setCreatedBy(operatorId);
+                em.persist(sc);
+                made++;
+            }
+        }
+        em.flush();
+        return made;
+    }
+
+    /**
+     * 老数据修复：已转化潜客要挂上一张"确实在之后付款"的订单，否则有效开卡算不出来。
+     * 演示店里潜客是先造的，订单时间对不上，这里按订单付款时间回填潜客创建时间。
+     */
+    private int repairConvertedLeads(VenueEntity venue) {
+        List<SalesLeadEntity> leads = em.createQuery(
+                        "select l from SalesLeadEntity l where l.venueId = :v and l.stage = 'CONVERTED' order by l.id",
+                        SalesLeadEntity.class)
+                .setParameter("v", venue.getId()).getResultList();
+        if (leads.isEmpty()) return 0;
+
+        // 只有 NEW 类型的已付订单才算"开卡"（RENEW 是续费，不计入转化）
+        List<SalesOrderEntity> orders = em.createQuery(
+                        "select o from SalesOrderEntity o where o.venueId = :v and o.orderType = 'NEW'"
+                                + " and o.status in ('PAID','PARTIALLY_REFUNDED') and o.paidAt is not null order by o.id",
+                        SalesOrderEntity.class)
+                .setParameter("v", venue.getId()).getResultList();
+        // converted_order_id 有唯一约束：一张订单只能挂一条潜客。
+        // 先判断哪些潜客已经对得上（订单付款晚于潜客创建），剩下的才需要补。
+        java.util.Map<Long, SalesOrderEntity> byId = new java.util.HashMap<>();
+        for (SalesOrderEntity o : orders) byId.put(o.getId(), o);
+        java.util.Set<Long> used = new java.util.HashSet<>();
+        for (SalesLeadEntity l : leads) {
+            if (l.getConvertedOrderId() != null) used.add(l.getConvertedOrderId());
+        }
+        List<SalesOrderEntity> free = new ArrayList<>();
+        for (SalesOrderEntity o : orders) if (!used.contains(o.getId())) free.add(o);
+
+        int fixed = 0;
+        int next = 0;
+        for (SalesLeadEntity lead : leads) {
+            SalesOrderEntity current = lead.getConvertedOrderId() == null ? null : byId.get(lead.getConvertedOrderId());
+            boolean qualified = current != null && current.getPaidAt() != null
+                    && !current.getPaidAt().isBefore(lead.getCreatedAt());
+            if (qualified) continue;
+            if (next >= free.size()) break;
+            SalesOrderEntity order = free.get(next++);
+            lead.setConvertedOrderId(order.getId());
+            lead.setConvertedMemberId(order.getMemberId());
+            lead.setConvertedAt(order.getPaidAt());
+            lead.setNextFollowAt(null);
+            // created_at 是 updatable=false，只能走原生 SQL 改：
+            // 有效开卡要求"订单付款晚于潜客创建"，时间对不上的就得把创建时间往前挪。
+            LocalDateTime joined = order.getPaidAt().minusDays(2);
+            em.createNativeQuery("update sales_lead set created_at = :t, visited_at = :v, trial_completed_at = :c where id = :id")
+                    .setParameter("t", joined)
+                    .setParameter("v", joined.plusDays(1))
+                    .setParameter("c", joined.plusDays(2))
+                    .setParameter("id", lead.getId())
+                    .executeUpdate();
+            fixed++;
+        }
+        em.flush();
+        return fixed;
+    }
+
+    /* ==================== 辅助 ==================== */
+
+    private VenueEntity demoVenue() {
+        List<VenueEntity> list = em.createQuery("select v from VenueEntity v where v.code = :c", VenueEntity.class)
+                .setParameter("c", VENUE_CODE).setMaxResults(1).getResultList();
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    private Long userId(String username) {
+        List<Long> ids = em.createQuery("select u.id from SysUserEntity u where u.username = :u", Long.class)
+                .setParameter("u", username).setMaxResults(1).getResultList();
+        return ids.isEmpty() ? null : ids.get(0);
+    }
+}
