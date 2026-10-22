@@ -1,5 +1,6 @@
 package com.gym.fitness.config;
 
+import com.gym.fitness.module.auth.entity.SysUserEntity;
 import com.gym.fitness.module.booking.entity.BookingEntity;
 import com.gym.fitness.module.commercial.entity.MemberEntitlementEntity;
 import com.gym.fitness.module.commercial.entity.MembershipProductEntity;
@@ -8,6 +9,7 @@ import com.gym.fitness.module.course.entity.CourseEntity;
 import com.gym.fitness.module.course.entity.CourseScheduleEntity;
 import com.gym.fitness.module.member.entity.BodyMeasurementEntity;
 import com.gym.fitness.module.member.entity.MemberEntity;
+import com.gym.fitness.module.organization.entity.RoleEntity;
 import com.gym.fitness.module.organization.entity.VenueEntity;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
@@ -51,6 +53,9 @@ public class DemoPersonaSeeder implements ApplicationRunner {
     @PersistenceContext
     private EntityManager em;
 
+    private final org.springframework.security.crypto.password.PasswordEncoder passwordEncoder;
+    private final com.gym.fitness.module.persona.service.PersonaService personaService;
+
     private final Random rnd = new Random(20261022L);
 
     private static final String[] SURNAMES = {"林", "周", "陈", "唐", "顾", "苏", "陆", "叶", "江", "许",
@@ -72,28 +77,71 @@ public class DemoPersonaSeeder implements ApplicationRunner {
             return;
         }
         long start = System.currentTimeMillis();
-        Long coachId = firstCoachId();
-        Long operatorId = firstAdminId();
 
         VenueEntity venue = createVenue();
+        // 先建演示店自己的账号：店长/顾问/教练/前台都属于这家店。
+        // 否则用总部账号登录，画像与活动会是空的（门店隔离生效，演示当场翻车）。
+        Long demoCoachId = createVenueAccounts(venue.getId());
+        Long coachId = demoCoachId != null ? demoCoachId : firstCoachId();
+        Long operatorId = firstAdminId();
+
         List<CourseEntity> courseList = createCourses(venue.getId(), operatorId);
         List<MembershipProductEntity> productList = createProducts(venue.getId(), operatorId);
         List<CourseScheduleEntity> scheduleList = createSchedules(venue.getId(), coachId, operatorId, courseList);
         List<Long> memberIds = createMembers(venue.getId(), coachId, operatorId);
         createOrdersAndEntitlements(memberIds, ventureSafe(venue.getId()), productList, operatorId);
         createBookingsAndMeasures(memberIds, scheduleList, venue.getId());
+        createCouponTemplates(venue.getId(), operatorId);
 
-        log.info("[demo-persona] 完成：门店={} 会员={} 课程={} 产品={} 排课={} 用时 {}ms",
+        // 入会时间是用原生 SQL 回填的，当前会话里仍是 @CreationTimestamp 的旧值。
+        // 不清会话就算画像，在训天数会全部算成 0，所有人都会落进「新客」。
+        em.flush();
+        em.clear();
+
+        // 种子数据建完立刻算一遍画像：演示模式一打开就该有分布，
+        // 不能让人先手动点一次「重建画像」才有东西可看。
+        var rebuilt = personaService.rebuild(venue.getId());
+
+        log.info("[demo-persona] 完成：门店={} 会员={} 课程={} 产品={} 排课={} 画像={} 用时 {}ms",
                 venue.getName(), memberIds.size(), courseList.size(), productList.size(),
-                scheduleList.size(), System.currentTimeMillis() - start);
+                scheduleList.size(), rebuilt.processed(), System.currentTimeMillis() - start);
     }
 
     private Long ventureSafe(Long id) {
         return id;
     }
 
-    private Long firstCoachId() {
-        List<Long> ids = em.createQuery(
+    /**
+     * 演示店自带两张可用优惠券：没有券的话，「营销活动」连"开始"都点不了，演示会卡住。
+     */
+    private void createCouponTemplates(Long venueId, Long operatorId) {
+        LocalDate today = LocalDate.now();
+        createCoupon(venueId, operatorId, "新客首课立减 20 元", "FULL_REDUCTION", 10000L, 2000L, null, today);
+        createCoupon(venueId, operatorId, "续费九折券", "DISCOUNT", 0L, 0L, new BigDecimal("0.9000"), today);
+        em.flush();
+    }
+
+    private void createCoupon(Long venueId, Long operatorId, String name, String type,
+                              Long thresholdCents, Long discountCents, BigDecimal rate, LocalDate today) {
+        com.gym.fitness.module.coupon.entity.CouponTemplateEntity t =
+                new com.gym.fitness.module.coupon.entity.CouponTemplateEntity();
+        t.setVenueId(venueId);
+        t.setName(name);
+        t.setCouponType(type);
+        t.setThresholdCents(thresholdCents);
+        t.setDiscountCents(discountCents);
+        t.setDiscountRate(rate);
+        t.setTotalQuantity(0);
+        t.setIssuedQuantity(0);
+        t.setValidFrom(today);
+        t.setValidUntil(today.plusDays(90));
+        t.setStatus("ACTIVE");
+        t.setNote("演示数据");
+        t.setCreatedBy(operatorId);
+        em.persist(t);
+    }
+
+    private Long firstCoachId() {        List<Long> ids = em.createQuery(
                 "select u.id from SysUserEntity u where u.role.code = 'COACH' order by u.id", Long.class)
                 .setMaxResults(1).getResultList();
         return ids.isEmpty() ? null : ids.get(0);
@@ -117,6 +165,44 @@ public class DemoPersonaSeeder implements ApplicationRunner {
         em.persist(v);
         em.flush();
         return v;
+    }
+
+    /**
+     * 演示店自带的账号。口令统一 password（与本地演示账号一致），不强制改密。
+     *
+     * @return 演示店教练的 user id（排课与私教都要绑真实教练账号）
+     */
+    private Long createVenueAccounts(Long venueId) {
+        String[][] defs = {
+                {"demo_manager", "MANAGER", "演示店长"},
+                {"demo_sales", "SALES", "演示顾问"},
+                {"demo_coach", "COACH", "演示教练"},
+                {"demo_reception", "RECEPTION", "演示前台"}
+        };
+        Long coachUserId = null;
+        for (String[] def : defs) {
+            RoleEntity role = em.createQuery("select r from RoleEntity r where r.code = :c", RoleEntity.class)
+                    .setParameter("c", def[1]).getResultStream().findFirst().orElse(null);
+            if (role == null) continue;
+            SysUserEntity u = new SysUserEntity();
+            u.setUsername(def[0]);
+            u.setRealName(def[2]);
+            u.setPasswordHash(passwordEncoder.encode("password"));
+            u.setRoleId(role.getId());
+            u.setRole(role);
+            u.setVenueId(venueId);
+            u.setStatus("ACTIVE");
+            u.setMustChangePassword(false);
+            u.setCoach("COACH".equals(def[1]));
+            em.persist(u);
+            if ("COACH".equals(def[1])) {
+                em.flush();
+                coachUserId = u.getId();
+            }
+        }
+        em.flush();
+        log.info("[demo-persona] 演示账号已创建：demo_manager / demo_sales / demo_coach / demo_reception，口令 password");
+        return coachUserId;
     }
 
     private List<CourseEntity> createCourses(Long venueId, Long adminId) {
