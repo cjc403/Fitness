@@ -59,6 +59,17 @@ export interface IssueResult {
   message: string
 }
 
+/** 发放名单一行：谁领了、券什么状态、什么时候核销。 */
+export interface IssueRow {
+  memberId: number
+  memberName: string | null
+  memberNo: string | null
+  couponStatus: string | null
+  couponStatusLabel: string
+  issuedAt: string | null
+  usedAt: string | null
+}
+
 /** request 拦截器已把 AxiosResponse 解包成业务 data，这里只做类型对齐。 */
 const unwrap = <T>(p: Promise<unknown>) => p as unknown as Promise<T>
 
@@ -74,3 +85,4 @@ export const createCampaign = (body: CampaignRequest) => unwrap<CampaignView>(re
 export const activateCampaign = (id: number) => unwrap<CampaignView>(request.post(`${base}/${id}/activate`))
 export const issueCampaign = (id: number) => unwrap<IssueResult>(request.post(`${base}/${id}/issue`))
 export const endCampaign = (id: number) => unwrap<CampaignView>(request.post(`${base}/${id}/end`))
+export const listCampaignIssues = (id: number) => unwrap<IssueRow[]>(request.get(`${base}/${id}/issues`))

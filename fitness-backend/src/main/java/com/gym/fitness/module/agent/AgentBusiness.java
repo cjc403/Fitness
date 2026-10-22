@@ -36,6 +36,7 @@ public class AgentBusiness {
  private final CourseScheduleRepository schedules;private final MemberRepository members;private final MemberService memberService;
  private final MemberPortalService portal;private final TrainingPlanService training;private final TrainingPlanAccess trainingAccess;
  private final LeadService leads;private final RetentionService retention;private final CashShiftService cash;private final AnalyticsService analytics;
+ private final com.gym.fitness.module.persona.service.PersonaService personaService;
  private final SysUserRepository users;
  private final com.gym.fitness.module.finance.service.EntitlementValueService values;
  private final com.gym.fitness.common.util.VenueMutationLock venueLock;
@@ -52,6 +53,7 @@ public class AgentBusiness {
    case "courses" -> "MEMBER".equals(role)?portal.schedules().stream().filter(s->!s.getStartTime().toLocalDate().isBefore(from)&&!s.getStartTime().toLocalDate().isAfter(to)&&match(s.getCourseName(),keyword)).toList():courses.listSchedules(from,to).stream().filter(s->!"COACH".equals(role)||actor.getId().equals(s.getCoachId())).filter(s->match(s.getCourse()==null?"":s.getCourse().getName(),keyword)).map(this::scheduleView).toList();
    case "bookings" -> "MEMBER".equals(role)?portal.bookings().stream().filter(b->match(b.getCourseName(),keyword)).toList():bookings.list().stream().map(BookingResponse::from).filter(b->match(b.member()==null?"":b.member().realName(),keyword)||match(b.schedule()==null||b.schedule().course()==null?"":b.schedule().course().name(),keyword)).toList();
    case "members" -> memberService.list(keyword,page,20,null);
+   case "personas" -> personaView(args,page);
    case "training_plans" -> training.workbench(null,"ALL",keyword,page,20,"MEMBER".equals(role));
    case "students" -> training.students(keyword,page,20);
    case "leads" -> args.has("leadId")?leads.detail(args.get("leadId").asLong()):leads.workbench(null,"ALL","ALL",keyword,page,20);
@@ -64,6 +66,32 @@ public class AgentBusiness {
   var slice=AgentQueryPaging.slice(name,json.valueToTree(value),page);boolean[] cut={false};var data=project(slice.data(),cut,new int[]{24000},0,false);var pagination=slice.pagination()==null?null:slice.pagination().contentTruncated(cut[0]);return new ToolResult(name,tool.label(),data,"FitChain 本地业务数据库",LocalDateTime.now(),cut[0]||pagination!=null&&pagination.total()>pagination.returned(),pagination);
  }
  private static boolean match(String s,String keyword){return keyword.isEmpty()||(s!=null&&s.toLowerCase(Locale.ROOT).contains(keyword.toLowerCase(Locale.ROOT)));}
+
+ /**
+  * 画像查询：只做只读检索，复用 PersonaService 的门店范围与筛选口径。
+  * 讲给店长的必须和界面上看到的一致，所以这里不重新算分、不改分。
+  */
+ private Map<String,Object> personaView(JsonNode args,int page){
+  String stage=args.path("stage").asText(""),tag=args.path("tag").asText("");
+  Integer minRisk=args.has("minRisk")?args.get("minRisk").asInt():null;
+  Integer inactiveDays=args.has("inactiveDays")?args.get("inactiveDays").asInt():null;
+  var result=personaService.search(identity.contextVenue(),
+          stage.isEmpty()?null:stage, null, minRisk, inactiveDays, tag.isEmpty()?null:tag,
+          org.springframework.data.domain.PageRequest.of(page-1,20));
+  List<Map<String,Object>> rows=new ArrayList<>();
+  for(var c:result.getContent()){
+   Map<String,Object> row=new LinkedHashMap<>();
+   row.put("memberId",c.memberId());row.put("memberNo",c.memberNo());row.put("memberName",c.memberName());
+   row.put("stage",c.stageLabel());row.put("compositeScore",c.compositeScore());
+   row.put("churnRisk",c.churnRisk());row.put("daysSinceLastVisit",c.daysSinceLastVisit());
+   row.put("netPaidYuan",java.math.BigDecimal.valueOf(c.netPaidCents()).movePointLeft(2));
+   row.put("tags",c.tags().stream().map(t->t.label()).toList());
+   rows.add(row);
+  }
+  Map<String,Object> out=new LinkedHashMap<>();
+  out.put("records",rows);out.put("total",result.getTotalElements());out.put("page",page);out.put("size",20);
+  return out;
+}
  /** A fixed scoped lookup for receipt verification, independent of display paging. */
  @Transactional(readOnly=true)
  public JsonNode bookingEvidence(long id,long scheduleId){

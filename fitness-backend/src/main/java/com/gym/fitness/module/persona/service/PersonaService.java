@@ -131,7 +131,7 @@ public class PersonaService {
                 netPaidCents, orderCount, v30, v90, daysSince,
                 attended, cancelled, noShow, tenure,
                 activeEntitlements, remainingValueCents, daysToExpiry, churnFromAnalytics,
-                m.getTrainingGoal(), null, measures.size(), weightDelta, fatDelta);
+                goalLabel(m.getTrainingGoal()), null, measures.size(), weightDelta, fatDelta);
 
         var result = PersonaScoring.score(inputs);
 
@@ -184,6 +184,22 @@ public class PersonaService {
         return BigDecimal.valueOf(part * 100.0 / total).setScale(2, java.math.RoundingMode.HALF_UP);
     }
 
+    /**
+     * 训练目标归一：会员档案里存的是领域代码（FAT_LOSS 等，见 {@code BodyMeasurementService.GOALS}），
+     * 评分规则用的是中文口径。不归一的话「减脂中/增肌中」这类标签永远不会命中。
+     * 已经是中文的历史数据原样透传。
+     */
+    static String goalLabel(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case "FAT_LOSS" -> "减脂";
+            case "MUSCLE_GAIN" -> "增肌";
+            case "ENDURANCE" -> "体能";
+            case "POSTURE", "GENERAL" -> "综合训练";
+            default -> raw;
+        };
+    }
+
     /** 把输入与依据一起存下来，详情页不用重算就能讲清楚分数来源。 */
     private String buildSnapshot(PersonaScoring.Inputs in, PersonaScoring.Result r) {
         ObjectNode root = json.createObjectNode();
@@ -230,7 +246,13 @@ public class PersonaService {
 
     /* ================= 查询 ================= */
 
-    @Transactional(readOnly = true)
+    /**
+     * 详情：没有画像就地补算。
+     *
+     * <p>注意**不能**标 readOnly —— 补算要写库，而只读事务是 FlushMode.MANUAL，
+     * save 不会落盘，紧接着的查询会查不到并抛出"画像不存在"。</p>
+     */
+    @Transactional
     public PersonaView detail(Long memberId) {
         MemberPersonaEntity p = personaRepository.findByMemberId(memberId).orElse(null);
         if (p == null) {
@@ -305,27 +327,26 @@ public class PersonaService {
 
     @Transactional(readOnly = true)
     public Overview overview(Long venueId) {
-        List<MemberPersonaEntity> all = personaRepository.findAll().stream()
-                .filter(p -> venueId == null || venueId.equals(p.getVenueId())).toList();
         Map<String, Long> stageCount = new LinkedHashMap<>();
-        for (MemberPersonaEntity p : all) {
-            stageCount.merge(p.getStage(), 1L, Long::sum);
+        for (Object[] row : personaRepository.countGroupByStage(venueId)) {
+            if (row[0] != null) stageCount.put((String) row[0], ((Number) row[1]).longValue());
         }
         List<StageBucket> stages = new ArrayList<>();
         for (PersonaScoring.Stage st : PersonaScoring.Stage.values()) {
             stages.add(new StageBucket(st.name(), st.label, stageCount.getOrDefault(st.name(), 0L)));
         }
-        List<Long> ids = all.stream().map(MemberPersonaEntity::getMemberId).toList();
+        List<Long> ids = personaRepository.findMemberIds(venueId);
         List<TagBucket> topTags = new ArrayList<>();
         if (!ids.isEmpty()) {
             tagRepository.countByTagsIn(ids).stream().limit(8).forEach(row ->
                     topTags.add(new TagBucket((String) row[0], label((String) row[0]), ((Number) row[1]).longValue())));
         }
-        long atRisk = all.stream().filter(p -> p.getChurnRisk() != null && p.getChurnRisk() >= 70).count();
-        long silent = all.stream().filter(p -> p.getDaysSinceLastVisit() != null && p.getDaysSinceLastVisit() > 30
-                && p.getValueScore() != null && p.getValueScore() >= 85).count();
-        long avg = all.isEmpty() ? 0 : Math.round(all.stream().mapToInt(MemberPersonaEntity::getCompositeScore).average().orElse(0));
-        return new Overview(all.size(), stages, topTags, atRisk, silent, avg);
+        long total = personaRepository.countScoped(venueId);
+        long atRisk = personaRepository.countAtRisk(venueId, 70);
+        long silent = personaRepository.countSilent(venueId, 85, 30);
+        Double avgRaw = personaRepository.averageComposite(venueId);
+        long avg = avgRaw == null ? 0 : Math.round(avgRaw);
+        return new Overview(total, stages, topTags, atRisk, silent, avg);
     }
 
     public static String stageLabel(String stage) {

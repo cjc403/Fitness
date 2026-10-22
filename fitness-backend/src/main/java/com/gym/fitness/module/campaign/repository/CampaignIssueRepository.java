@@ -27,4 +27,9 @@ public interface CampaignIssueRepository extends JpaRepository<CampaignIssueEnti
             + " where c.couponTemplateId = :templateId and c.memberId in :memberIds"
             + " and c.status = 'USED' and o.id = c.usedOrderId")
     java.math.BigDecimal revenueOf(@Param("templateId") Long templateId, @Param("memberIds") Collection<Long> memberIds);
+
+    /** 发放名单的券状态：一条 [memberId, status, usedAt]，用于复盘"谁领了、谁用了"。 */
+    @Query("select c.memberId, c.status, c.usedAt from MemberCouponEntity c"
+            + " where c.couponTemplateId = :templateId and c.memberId in :memberIds")
+    List<Object[]> couponStates(@Param("templateId") Long templateId, @Param("memberIds") Collection<Long> memberIds);
 }

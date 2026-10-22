@@ -38,6 +38,7 @@
           </template>
         </el-table-column>
         <el-table-column label="体测" width="110"><template #default="{row}"><el-button link type="primary" @click="openBody(row)" data-agent-type="member" :data-agent-id="row.id" :data-agent-label="row.name || row.realName || row.title || row.memberName || ''">体测档案</el-button></template></el-table-column>
+        <el-table-column label="画像" width="100"><template #default="{row}"><el-button link type="primary" :icon="DataLine" @click="openPersona(row)" data-agent-type="member" :data-agent-id="row.id" :data-agent-label="row.name || row.realName || ''">画像</el-button></template></el-table-column>
         <el-table-column v-if="canWrite" label="操作" width="330" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openEdit(row)" data-agent-type="member" :data-agent-id="row.id" :data-agent-label="row.name || row.realName || row.title || row.memberName || ''" data-agent-action="edit">编辑</el-button>
@@ -119,13 +120,16 @@
     <el-drawer v-model="bodyVisible" :title="`${bodyStudent?.member?.realName || bodyStudent?.realName || '会员'} 的体测档案`" size="72%">
       <BodyMeasurePanel v-if="bodyStudent" :member-id="bodyMemberId" :member-name="bodyStudent?.member?.realName || bodyStudent?.realName" />
     </el-drawer>
+    <el-drawer v-model="personaVisible" :title="`${personaMember?.realName || '会员'} 的会员画像`" size="640px">
+      <PersonaDetail :member-id="personaMemberId" />
+    </el-drawer>
 </template>
 
 <script setup lang="ts">
 import WorkspaceHero from '@/components/WorkspaceHero.vue'
 import { onMounted, reactive, ref, computed } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
-import { Plus, Search } from '@element-plus/icons-vue'
+import { Plus, Search, DataLine } from '@element-plus/icons-vue'
 import { hasPermission } from '@/utils/auth'
 import {
   createMember,
@@ -141,6 +145,7 @@ import {
 } from '@/api/modules/member'
 import { listAdvisors, type AdvisorRef } from '@/api/modules/advisor'
 import BodyMeasurePanel from '@/components/BodyMeasurePanel.vue'
+import PersonaDetail from '@/components/PersonaDetail.vue'
 
 const loading = ref(false)
 const saving = ref(false)
@@ -191,6 +196,10 @@ const advisors=ref<AdvisorRef[]>([]),coaches=ref<AdvisorRef[]>([])
 const bodyVisible=ref(false),bodyStudent=ref<any>(null)
 const bodyMemberId=computed(()=>bodyStudent.value?.id)
 const openBody=(row:any)=>{bodyStudent.value=row;bodyVisible.value=true}
+// 画像抽屉：从会员档案直接看「这个人值不值得留、该做什么」
+const personaVisible=ref(false),personaMember=ref<any>(null)
+const personaMemberId=computed(()=>personaMember.value?.id ?? null)
+const openPersona=(row:any)=>{personaMember.value=row;personaVisible.value=true}
 const loadAssignees=async()=>{try{const [a,c]=await Promise.all([listAdvisors('SALES'),listAdvisors('COACH')]);advisors.value=a.data;coaches.value=c.data}catch{}}
 const rules: FormRules = {
   memberNo: [{ required: true, message: '请输入会员编号', trigger: 'blur' }],

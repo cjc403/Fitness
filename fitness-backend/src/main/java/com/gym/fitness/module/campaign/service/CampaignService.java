@@ -9,6 +9,8 @@ import com.gym.fitness.module.campaign.repository.CampaignIssueRepository;
 import com.gym.fitness.module.campaign.repository.CampaignRepository;
 import com.gym.fitness.module.coupon.dto.CouponDtos.IssueRequest;
 import com.gym.fitness.module.coupon.service.CouponService;
+import com.gym.fitness.module.member.entity.MemberEntity;
+import com.gym.fitness.module.member.repository.MemberRepository;
 import com.gym.fitness.module.persona.dto.PersonaDtos.PersonaCard;
 import com.gym.fitness.module.persona.service.PersonaService;
 import lombok.RequiredArgsConstructor;
@@ -32,6 +34,7 @@ public class CampaignService {
 
     private final CampaignRepository campaigns;
     private final CampaignIssueRepository issues;
+    private final MemberRepository memberRepository;
     private final PersonaService personaService;
     private final CouponService couponService;
     private final ObjectMapper json;
@@ -192,16 +195,10 @@ public class CampaignService {
         if (c.getCouponTemplateId() == null) {
             throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED, "请先为该活动绑定优惠券");
         }
-        AudiencePreview preview = preview(c.getVenueId(), parseRule(c.getAudienceRule()));
-        List<Long> targets = new ArrayList<>();
-        for (PreviewMember m : preview.sample()) {
-            targets.add(m.memberId());
-        }
-        // sample 只有 20 条，这里取全量人群
-        var page = personaService.search(c.getVenueId(),
-                parseRule(c.getAudienceRule()).stage(), parseRule(c.getAudienceRule()).minScore(),
-                parseRule(c.getAudienceRule()).minRisk(), parseRule(c.getAudienceRule()).inactiveDays(),
-                parseRule(c.getAudienceRule()).tag(), PageRequest.of(0, MAX_AUDIENCE));
+        // 预览只给前 20 条样例，发放必须自己取全量人群（上限 MAX_AUDIENCE）
+        AudienceRule rule = parseRule(c.getAudienceRule());
+        var page = personaService.search(c.getVenueId(), rule.stage(), rule.minScore(),
+                rule.minRisk(), rule.inactiveDays(), rule.tag(), PageRequest.of(0, MAX_AUDIENCE));
         List<Long> all = page.getContent().stream().map(PersonaCard::memberId).toList();
         List<Long> pending = new ArrayList<>();
         for (Long memberId : all) {
@@ -210,7 +207,6 @@ public class CampaignService {
         if (pending.isEmpty()) {
             return new IssueResult(0, all.size(), "该活动的人群都已发放过，未重复发券");
         }
-        int before = (int) issues.countByCampaignId(id);
         IssueRequest req = new IssueRequest();
         req.setMemberIds(pending);
         req.setQuantityPerMember(1);
@@ -232,6 +228,48 @@ public class CampaignService {
         CampaignEntity c = require(id, venueId);
         c.setStatus(CampaignEntity.STATUS_ENDED);
         return view(campaigns.save(c));
+    }
+
+    /** 发放名单：复盘时店长最想知道"发给了谁、谁真的用了"。 */
+    @Transactional(readOnly = true)
+    public List<IssueRow> issuedMembers(Long id, Long venueId) {
+        CampaignEntity c = require(id, venueId);
+        List<CampaignIssueEntity> rows = issues.findByCampaignId(id);
+        if (rows.isEmpty()) return List.of();
+        List<Long> memberIds = rows.stream().map(CampaignIssueEntity::getMemberId).toList();
+        Map<Long, MemberEntity> memberMap = new HashMap<>();
+        memberRepository.findAllById(memberIds).forEach(m -> memberMap.put(m.getId(), m));
+
+        Map<Long, String> statusMap = new HashMap<>();
+        Map<Long, java.time.LocalDateTime> usedAt = new HashMap<>();
+        if (c.getCouponTemplateId() != null) {
+            for (Object[] row : issues.couponStates(c.getCouponTemplateId(), memberIds)) {
+                Long memberId = (Long) row[0];
+                statusMap.put(memberId, (String) row[1]);
+                usedAt.put(memberId, (java.time.LocalDateTime) row[2]);
+            }
+        }
+
+        List<IssueRow> out = new ArrayList<>();
+        for (CampaignIssueEntity row : rows) {
+            MemberEntity m = memberMap.get(row.getMemberId());
+            String status = statusMap.get(row.getMemberId());
+            out.add(new IssueRow(row.getMemberId(),
+                    m == null ? null : m.getRealName(),
+                    m == null ? null : m.getMemberNo(),
+                    status, couponStatusLabel(status),
+                    row.getIssuedAt(), usedAt.get(row.getMemberId())));
+        }
+        return out;
+    }
+
+    public static String couponStatusLabel(String status) {
+        return switch (status == null ? "" : status) {
+            case "UNUSED" -> "未使用";
+            case "USED" -> "已核销";
+            case "EXPIRED" -> "已过期";
+            default -> "未知";
+        };
     }
 
     private CampaignEntity require(Long id, Long venueId) {

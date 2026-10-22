@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
 import WorkspaceHero from '@/components/WorkspaceHero.vue'
 import { listCouponTemplates, type CouponTemplate } from '@/api/modules/coupon'
 import {
-  activateCampaign, createCampaign, endCampaign, issueCampaign, listCampaigns,
-  previewAudience, type AudiencePreview, type AudienceRule, type CampaignView
+  activateCampaign, createCampaign, endCampaign, issueCampaign, listCampaignIssues, listCampaigns,
+  previewAudience, type AudiencePreview, type AudienceRule, type CampaignView, type IssueRow
 } from '@/api/modules/campaign'
 
 const loading = ref(false)
 const rows = ref<CampaignView[]>([])
 const templates = ref<CouponTemplate[]>([])
+const route = useRoute()
+const router = useRouter()
 
 const dialog = ref(false)
 const saving = ref(false)
@@ -158,9 +161,39 @@ async function finish(row: CampaignView) {
   }
 }
 
-onMounted(() => {
-  load()
-  loadTemplates()
+/* 发放名单：回答"发给了谁、谁真的用了" */
+const issuesDrawer = ref(false)
+const issuesLoading = ref(false)
+const issuesCampaign = ref<CampaignView | null>(null)
+const issuesRows = ref<IssueRow[]>([])
+
+async function openIssues(row: CampaignView) {
+  issuesCampaign.value = row
+  issuesDrawer.value = true
+  issuesLoading.value = true
+  try {
+    issuesRows.value = await listCampaignIssues(row.id)
+  } catch {
+    issuesRows.value = []
+    ElMessage.error('读取发放名单失败')
+  } finally {
+    issuesLoading.value = false
+  }
+}
+
+onMounted(async () => {
+  await Promise.all([load(), loadTemplates()])
+  // 从会员画像页带条件跳过来：直接开新建窗口并预览，省掉重复筛选
+  const q = route.query
+  if (q.stage || q.tag || q.minScore || q.inactiveDays) {
+    openCreate()
+    form.value.audience.stage = (q.stage as string) || ''
+    form.value.audience.tag = (q.tag as string) || ''
+    form.value.audience.minScore = q.minScore ? Number(q.minScore) : null
+    form.value.audience.inactiveDays = q.inactiveDays ? Number(q.inactiveDays) : null
+    await doPreview()
+    router.replace({ path: '/campaigns' })
+  }
 })
 </script>
 
@@ -205,11 +238,12 @@ onMounted(() => {
         <el-table-column label="带来净收" width="120">
           <template #default="{ row }">{{ money(row.revenueCents) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="220" fixed="right">
+        <el-table-column label="操作" width="260" fixed="right">
           <template #default="{ row }">
             <el-button v-if="row.status === 'DRAFT'" link type="primary" @click="activate(row)">开始活动</el-button>
             <el-button v-if="row.status === 'ACTIVE'" link type="primary" @click="issue(row)">发放</el-button>
             <el-button v-if="row.status === 'ACTIVE'" link type="warning" @click="finish(row)">结束</el-button>
+            <el-button link @click="openIssues(row)">发放名单</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -271,6 +305,37 @@ onMounted(() => {
         <el-button type="primary" :loading="saving" @click="save">保存为草稿</el-button>
       </template>
     </el-dialog>
+
+    <el-drawer v-model="issuesDrawer" :title="`${issuesCampaign?.name || ''} · 发放名单`" size="620px">
+      <div v-loading="issuesLoading" class="issues-body">
+        <el-alert v-if="!issuesLoading && !issuesRows.length" type="info" :closable="false"
+                  title="还没有发放记录。活动开始后点「发放」才会生成名单。" />
+        <template v-else>
+          <div class="issues-summary">
+            <span>共 {{ issuesRows.length }} 人</span>
+            <span>已核销 {{ issuesRows.filter(r => r.couponStatus === 'USED').length }} 人</span>
+            <span>未使用 {{ issuesRows.filter(r => r.couponStatus === 'UNUSED').length }} 人</span>
+          </div>
+          <el-table :data="issuesRows" style="width: 100%" max-height="520">
+            <el-table-column label="会员" min-width="150">
+              <template #default="{ row }">
+                <div class="cell"><strong>{{ row.memberName || '未填姓名' }}</strong><span>{{ row.memberNo }}</span></div>
+              </template>
+            </el-table-column>
+            <el-table-column label="券状态" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.couponStatus === 'USED' ? 'success' : 'info'" effect="plain">
+                  {{ row.couponStatusLabel }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="核销时间" min-width="160">
+              <template #default="{ row }">{{ row.usedAt ? row.usedAt.replace('T', ' ').slice(0, 16) : '—' }}</template>
+            </el-table-column>
+          </el-table>
+        </template>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
@@ -280,4 +345,6 @@ onMounted(() => {
 .cell span { color: #9aa3b2; font-size: 12px; }
 .unit { margin-left: 6px; color: #8b97a8; font-size: 12px; }
 .preview-list { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; color: #5b667a; font-size: 12px; }
+.issues-body { padding: 0 4px; }
+.issues-summary { display: flex; gap: 16px; margin-bottom: 12px; color: var(--wb-ink-2); font-size: 13px; }
 </style>

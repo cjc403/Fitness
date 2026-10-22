@@ -34,6 +34,13 @@ public class CampaignController {
         return Result.success(service.detail(id));
     }
 
+    /** 发放名单：谁领了、谁用了。 */
+    @GetMapping("/{id}/issues")
+    @PreAuthorize("hasAuthority('COUPON_READ')")
+    public Result<List<IssueRow>> issuedMembers(@PathVariable Long id) {
+        return Result.success(service.issuedMembers(id, scopedVenue()));
+    }
+
     /** 人群预览：发放前必看。 */
     @PostMapping("/preview")
     @PreAuthorize("hasAuthority('COUPON_READ')")

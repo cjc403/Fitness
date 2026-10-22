@@ -26,6 +26,7 @@ public class AgentTools {
   if(role("MEMBER","COACH","MANAGER","SUPER_ADMIN"))list.add(tool("training_plans","训练计划","查看权限范围内的训练计划，会员不显示草稿",false,obj("keyword",text("计划关键词",100),"page",integer("页码",1,10000))));
   if(role("COACH"))list.add(tool("students","我的学员","查询与本人存在服务关系的学员",false,obj("keyword",text("学员关键词",100),"page",integer("页码",1,10000))));
   if(role("RECEPTION","MANAGER","SUPER_ADMIN"))list.add(tool("members","会员查询","查找权限门店内会员的编号和状态，用于办理预约",false,obj("keyword",text("会员姓名或编号",100),"page",integer("页码",1,10000))));
+  if(role("MANAGER","SUPER_ADMIN"))list.add(tool("personas","会员画像","按生命周期阶段、标签、流失风险查看权限门店内的会员画像，用于回答谁该回访、谁快流失；只读，不改变任何评分",false,obj("stage",choice("生命周期阶段","STABLE","GROWING","NEW","DECLINING","AT_RISK","CHURNED"),"tag",choice("画像标签","HIGH_VALUE","HIGH_VALUE_SILENT","EXPIRING","NO_SHOW_RISK","NEW_MEMBER","HIGH_FREQUENCY","BODY_STALLED"),"minRisk",integer("最低流失风险分",0,100),"inactiveDays",integer("至少多少天未到店",0,365),"page",integer("页码，每页20条",1,10000))));
   if(role("SALES","MANAGER","SUPER_ADMIN")){
    list.add(tool("retention","续费与回访","查看本人负责或权限门店内的续费回访概况",false,obj("keyword",text("回访关键词",100),"page",integer("页码，每页20条",1,10000))));
    list.add(tool("leads","潜客查询","查询有权访问的潜客，可返回版本和接待顾问信息供体验预约使用",false,obj("keyword",text("潜客姓名关键词",100),"page",integer("页码",1,10000),"leadId",integer("潜客ID（填写后查询详情）",1,Long.MAX_VALUE))));

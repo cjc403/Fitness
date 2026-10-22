@@ -61,4 +61,14 @@ public final class CampaignDtos {
                               long skipped,
                               String message) {
     }
+
+    /** 发放名单的一行：谁领了、券现在什么状态、什么时候用的。 */
+    public record IssueRow(Long memberId,
+                           String memberName,
+                           String memberNo,
+                           String couponStatus,
+                           String couponStatusLabel,
+                           LocalDateTime issuedAt,
+                           LocalDateTime usedAt) {
+    }
 }

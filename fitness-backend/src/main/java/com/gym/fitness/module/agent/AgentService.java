@@ -18,7 +18,7 @@ public class AgentService {
  private static final Map<String,String> NAMES=Map.of("SUPER_ADMIN","总部经营助手","MANAGER","门店运营助手","RECEPTION","前台接待助手","SALES","会员顾问助手","COACH","教练训练助手","MEMBER","我的健身助手");
  public Map<String,Object> profile(){String role=identity.role();return Map.of("role",role,"roleName",NAMES.getOrDefault(role,"FitChain助手"),"greeting",greeting(role),"suggestions",suggestions(role),"tools",tools.available(),"model",model.status());}
  private String greeting(String role){return "你好，我是"+NAMES.getOrDefault(role,"FitChain助手")+"。可以讲解系统用法、查询权限范围内的真实业务数据，并准备操作预览；只有点击确认后才会办理。";}
- private List<String> suggestions(String role){return switch(role){case "MEMBER"->List.of("本周有哪些课程？","查看我的预约","查看我的训练计划");case "COACH"->List.of("本周我有哪些课程？","查看我的学员","查看训练计划");case "SALES"->List.of("查看我的潜客","有哪些续费回访任务？","查询接待顾问");case "RECEPTION"->List.of("今天有哪些课程？","查询预约","查看交班概况");default->List.of("查看经营概况","查看本周课程","查看交班概况");};}
+ private List<String> suggestions(String role){return switch(role){case "MEMBER"->List.of("本周有哪些课程？","查看我的预约","查看我的训练计划");case "COACH"->List.of("本周我有哪些课程？","查看我的学员","查看训练计划");case "SALES"->List.of("查看我的潜客","有哪些续费回访任务？","查询接待顾问");case "RECEPTION"->List.of("今天有哪些课程？","查询预约","查看交班概况");default->List.of("查看经营概况","哪些会员快流失了？","查看本周课程");};}
  public Reply chat(JsonNode request){
   if(request==null||!request.isObject())throw invalid("请求格式不正确");allow(request,Set.of("message","history","contextId"));
   var message=request.path("message");if(!message.isTextual()||message.asText().isBlank()||message.asText().length()>2000)throw invalid("请输入1至2000字的业务问题");

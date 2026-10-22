@@ -59,7 +59,8 @@ public class DemoPersonaSeeder implements ApplicationRunner {
             "航", "毅", "凯", "昂", "霆", "浩", "睿", "骁"};
     private static final String[] GIVEN_F = {"晓雨", "可心", "沐", "晴", "诺", "露", "禾", "乔", "安", "雅",
             "妍", "宁", "悦", "溪", "瑶", "薇", "菲", "岚"};
-    private static final String[] GOALS = {"减脂", "增肌", "体能", "综合训练"};
+    /** 训练目标必须写领域代码（与 {@code BodyMeasurementService.GOALS} 一致），不要写中文。 */
+    private static final String[] GOALS = {"FAT_LOSS", "MUSCLE_GAIN", "ENDURANCE", "POSTURE"};
 
     @Override
     @Transactional
@@ -375,10 +376,10 @@ public class DemoPersonaSeeder implements ApplicationRunner {
                     bm.setVenueId(venueId);
                     bm.setMeasuredOn(today.minusDays(30L * r).minusDays(i % 7));
                     String goal = GOALS[i % GOALS.length];
-                    if ("减脂".equals(goal)) {
+                    if ("FAT_LOSS".equals(goal)) {
                         weight = weight - 1.2;
                         fat = fat - 0.8;
-                    } else if ("增肌".equals(goal)) {
+                    } else if ("MUSCLE_GAIN".equals(goal)) {
                         weight = weight + 0.7;
                         fat = fat + 0.2;
                     }

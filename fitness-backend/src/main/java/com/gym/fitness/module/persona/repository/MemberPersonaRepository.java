@@ -40,6 +40,25 @@ public interface MemberPersonaRepository extends JpaRepository<MemberPersonaEnti
     @Query("select p.stage, count(p) from MemberPersonaEntity p where (:venueId is null or p.venueId = :venueId) group by p.stage")
     List<Object[]> countGroupByStage(@Param("venueId") Long venueId);
 
+    /** 概览统计走聚合，不要为了算数字把整表实体拉进内存。 */
+    @Query("select count(p) from MemberPersonaEntity p where (:venueId is null or p.venueId = :venueId)")
+    long countScoped(@Param("venueId") Long venueId);
+
+    @Query("select count(p) from MemberPersonaEntity p where (:venueId is null or p.venueId = :venueId)"
+            + " and p.churnRisk >= :risk")
+    long countAtRisk(@Param("venueId") Long venueId, @Param("risk") int risk);
+
+    /** 「高价值沉默」：价值分高但 30 天以上没到店，最值得回访的一群人。 */
+    @Query("select count(p) from MemberPersonaEntity p where (:venueId is null or p.venueId = :venueId)"
+            + " and p.valueScore >= :score and p.daysSinceLastVisit > :days")
+    long countSilent(@Param("venueId") Long venueId, @Param("score") int score, @Param("days") int days);
+
+    @Query("select avg(p.compositeScore) from MemberPersonaEntity p where (:venueId is null or p.venueId = :venueId)")
+    Double averageComposite(@Param("venueId") Long venueId);
+
+    @Query("select p.memberId from MemberPersonaEntity p where (:venueId is null or p.venueId = :venueId)")
+    List<Long> findMemberIds(@Param("venueId") Long venueId);
+
     @Query("select p from MemberPersonaEntity p where p.venueId = :venueId order by p.compositeScore desc")
     List<MemberPersonaEntity> findTopByVenue(@Param("venueId") Long venueId, Pageable pageable);
 }

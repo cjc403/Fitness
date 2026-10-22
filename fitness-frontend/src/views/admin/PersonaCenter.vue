@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, Search, User } from '@element-plus/icons-vue'
 import WorkspaceHero from '@/components/WorkspaceHero.vue'
-import PersonaRadar from '@/components/PersonaRadar.vue'
+import PersonaDetail from '@/components/PersonaDetail.vue'
 import {
-  getPersona, getPersonaOverview, rebuildPersonas, searchPersonas,
-  type PersonaCard, type PersonaOverview, type PersonaView
+  getPersonaOverview, rebuildPersonas, searchPersonas,
+  type PersonaCard, type PersonaOverview
 } from '@/api/modules/persona'
 
 const loading = ref(false)
 const rebuilding = ref(false)
+const router = useRouter()
 const overview = ref<PersonaOverview | null>(null)
 const rows = ref<PersonaCard[]>([])
 const total = ref(0)
@@ -25,8 +27,7 @@ const filters = ref({
 })
 
 const drawer = ref(false)
-const detail = ref<PersonaView | null>(null)
-const detailLoading = ref(false)
+const detailMemberId = ref<number | null>(null)
 
 const STAGE_COLORS: Record<string, string> = {
   STABLE: '#20ad7d', GROWING: '#2768ff', NEW: '#12a3b8',
@@ -89,15 +90,9 @@ async function loadList() {
   }
 }
 
-async function openDetail(row: PersonaCard) {
+function openDetail(row: PersonaCard) {
+  detailMemberId.value = row.memberId
   drawer.value = true
-  detailLoading.value = true
-  detail.value = null
-  try {
-    detail.value = await getPersona(row.memberId)
-  } finally {
-    detailLoading.value = false
-  }
 }
 
 async function rebuild() {
@@ -117,6 +112,26 @@ function reset() {
   filters.value = { stage: '', tag: '', minScore: null, inactiveDays: null }
   page.value = 1
   loadList()
+}
+
+/**
+ * 把当前筛选条件带到活动页，避免店长「先记住这批人是谁、再去活动页重选一遍」。
+ * 条件通过 query 传递，活动页打开新建窗口时会自动回填并预览。
+ */
+function createCampaignForAudience() {
+  if (!total.value) {
+    ElMessage.warning('当前筛选没有命中会员，先调整条件')
+    return
+  }
+  router.push({
+    path: '/campaigns',
+    query: {
+      stage: filters.value.stage || undefined,
+      tag: filters.value.tag || undefined,
+      minScore: filters.value.minScore ?? undefined,
+      inactiveDays: filters.value.inactiveDays ?? undefined
+    }
+  })
 }
 
 onMounted(async () => {
@@ -198,6 +213,7 @@ onMounted(async () => {
                          placeholder="未到店天数" style="width: 130px" aria-label="未到店天数" />
         <el-button type="primary" :icon="Search" @click="page = 1; loadList()">筛选</el-button>
         <el-button @click="reset">重置</el-button>
+        <el-button type="success" plain @click="createCampaignForAudience">用这批人做活动</el-button>
       </div>
 
       <el-table v-loading="loading" :data="rows" style="width: 100%" empty-text="暂无符合条件的会员">
@@ -245,54 +261,7 @@ onMounted(async () => {
     </el-card>
 
     <el-drawer v-model="drawer" size="640px" title="会员画像">
-      <div v-loading="detailLoading" class="drawer-body">
-        <template v-if="detail">
-          <div class="drawer-head">
-            <div>
-              <h2>{{ detail.memberName || '未填姓名' }}</h2>
-              <p>{{ detail.memberNo }} · 在训 {{ detail.tenureDays }} 天 · 有效权益 {{ detail.activeEntitlements }} 项</p>
-            </div>
-            <div class="score-badge">
-              <strong>{{ detail.compositeScore }}</strong>
-              <span>{{ detail.stageLabel }}</span>
-            </div>
-          </div>
-
-          <PersonaRadar :value="detail.valueScore" :active="detail.activeScore" :sticky="detail.stickyScore"
-                        :fulfillment="detail.fulfillmentScore" :risk="detail.churnRisk" />
-
-          <div class="tag-cloud">
-            <el-tag v-for="t in detail.tags" :key="t.code" size="small" effect="light">{{ t.label }}</el-tag>
-            <span v-if="!detail.tags.length" class="muted">暂无标签</span>
-          </div>
-
-          <div class="facts">
-            <div><span>累计实付</span><strong>{{ money(detail.netPaidCents) }}</strong></div>
-            <div><span>近 30 天到店</span><strong>{{ detail.visitCount30d }} 次</strong></div>
-            <div><span>距上次到店</span><strong>{{ detail.daysSinceLastVisit == null ? '从未' : detail.daysSinceLastVisit + ' 天' }}</strong></div>
-            <div><span>出勤率</span><strong>{{ detail.attendanceRate == null ? '—' : detail.attendanceRate + '%' }}</strong></div>
-            <div><span>流失风险</span><strong>{{ detail.churnRisk }} 分</strong></div>
-            <div><span>权益到期</span><strong>{{ detail.nextExpiryDate || '—' }}</strong></div>
-          </div>
-
-          <h3 class="section-title">分数是怎么来的</h3>
-          <div v-for="r in detail.reasons" :key="r.dimension" class="reason">
-            <div class="reason-head">
-              <span>{{ r.title }}</span>
-              <div class="reason-bar"><i :style="{ width: r.score + '%' }" /></div>
-              <strong>{{ r.score }}</strong>
-            </div>
-            <ul>
-              <li v-for="(line, i) in r.reasons" :key="i">{{ line }}</li>
-            </ul>
-          </div>
-
-          <h3 class="section-title">建议动作</h3>
-          <ul class="suggestions">
-            <li v-for="(s, i) in detail.suggestions" :key="i">{{ s }}</li>
-          </ul>
-        </template>
-      </div>
+      <PersonaDetail :member-id="detailMemberId" />
     </el-drawer>
   </div>
 </template>
@@ -322,28 +291,6 @@ onMounted(async () => {
 .risk-dot.low { background: #20ad7d; }
 .tag { margin: 2px 4px 2px 0; }
 .pager { display: flex; justify-content: flex-end; margin-top: 14px; }
-.drawer-body { padding: 0 6px 24px; }
-.drawer-head { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 8px; }
-.drawer-head h2 { color: #172033; font-size: 22px; }
-.drawer-head p { margin-top: 6px; color: #8b97a8; font-size: 12px; }
-.score-badge { text-align: right; }
-.score-badge strong { display: block; font-size: 34px; color: #2768ff; line-height: 1; }
-.score-badge span { color: #8b97a8; font-size: 12px; }
-.tag-cloud { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 4px; }
-.muted { color: #9aa3b2; font-size: 12px; }
-.facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 16px 0; }
-.facts div { padding: 12px; background: #f7f9fc; border-radius: 12px; }
-.facts span { display: block; color: #8b97a8; font-size: 12px; }
-.facts strong { color: #202a3d; font-size: 15px; }
-.section-title { margin: 18px 0 10px; color: #202a3d; font-size: 14px; }
-.reason { margin-bottom: 12px; }
-.reason-head { display: flex; align-items: center; gap: 10px; }
-.reason-head span { width: 40px; color: #5b667a; font-size: 12px; }
-.reason-bar { flex: 1; height: 6px; background: #eef3fa; border-radius: 4px; overflow: hidden; }
-.reason-bar i { display: block; height: 100%; background: linear-gradient(90deg, #6aa8ff, #2768ff); }
-.reason-head strong { width: 30px; text-align: right; color: #202a3d; font-size: 13px; }
-.reason ul { margin: 6px 0 0 50px; padding: 0; color: #6b7688; font-size: 12px; line-height: 1.7; }
-.suggestions { margin: 0; padding-left: 18px; color: #3f4a5c; font-size: 13px; line-height: 1.8; }
 @media (max-width: 1100px) {
   .metric-grid { grid-template-columns: repeat(2, 1fr); }
 }
