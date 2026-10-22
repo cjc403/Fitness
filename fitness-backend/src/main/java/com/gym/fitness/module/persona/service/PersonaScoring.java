@@ -90,7 +90,7 @@ public final class PersonaScoring {
         return clamp(base + bonus);
     }
 
-    /** 活跃：近 30 天到店频次 + 最近到店新鲜度。 */
+    /** 活跃：近 30 天到店天数（上课 ∪ 门禁）+ 最近到店新鲜度。 */
     private static int activeScore(Inputs in, List<String> why) {
         int v30 = in.visitCount30d();
         int base;
@@ -99,7 +99,7 @@ public final class PersonaScoring {
         else if (v30 >= 3) base = 55;
         else if (v30 >= 1) base = 30;
         else base = 0;
-        why.add("近 30 天到店 " + v30 + " 次 → " + base + " 分");
+        why.add("近 30 天到店 " + v30 + " 天（上课签到与门禁入场按天去重）→ " + base + " 分");
         Integer d = in.daysSinceLastVisit();
         int adj = 0;
         if (d == null) {

@@ -90,7 +90,7 @@ watch(() => props.memberId, load, { immediate: true })
 
       <div class="facts">
         <div><span>累计实付</span><strong>{{ money(detail.netPaidCents) }}</strong></div>
-        <div><span>近 30 天到店</span><strong>{{ detail.visitCount30d }} 次</strong></div>
+        <div><span>近 30 天到店</span><strong>{{ detail.visitCount30d }} 天</strong></div>
         <div><span>距上次到店</span><strong>{{ detail.daysSinceLastVisit == null ? '从未' : detail.daysSinceLastVisit + ' 天' }}</strong></div>
         <div><span>出勤率</span><strong>{{ detail.attendanceRate == null ? '—' : detail.attendanceRate + '%' }}</strong></div>
         <div><span>流失风险</span><strong>{{ detail.churnRisk }} 分</strong></div>

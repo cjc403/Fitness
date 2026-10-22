@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.gym.fitness.module.auth.entity.SysUserEntity;
 import com.gym.fitness.module.auth.repository.SysUserRepository;
+import com.gym.fitness.module.commercial.entity.MemberEntitlementEntity;
+import com.gym.fitness.module.commercial.entity.SalesOrderEntity;
 import com.gym.fitness.module.campaign.entity.CampaignEntity;
 import com.gym.fitness.module.campaign.repository.CampaignIssueRepository;
 import com.gym.fitness.module.campaign.repository.CampaignRepository;
@@ -71,6 +73,12 @@ class PersonaCampaignIntegrationTest {
     @Autowired MemberPersonaRepository personas;
     @Autowired MemberPersonaTagRepository personaTags;
     @Autowired JwtTokenProvider jwt;
+    @Autowired com.gym.fitness.module.commercial.repository.SalesOrderRepository orders;
+    @Autowired com.gym.fitness.module.finance.repository.RefundApplicationRepository refunds;
+    @Autowired com.gym.fitness.module.commercial.repository.AccessGrantRepository accessGrants;
+    @Autowired com.gym.fitness.module.finance.repository.EntitlementValueAccountRepository valueAccounts;
+    @Autowired com.gym.fitness.module.commercial.repository.MembershipProductRepository products;
+    @Autowired com.gym.fitness.module.commercial.repository.MemberEntitlementRepository entitlements;
 
     /* ======================= 画像 ======================= */
 
@@ -311,6 +319,172 @@ class PersonaCampaignIntegrationTest {
         assertThat(names).containsExactlyInAnyOrder("活动会员0", "活动会员1", "活动会员2");
         assertThat(records.get(0).path("stage").asText()).isEqualTo("新客");
         assertThat(records.get(0).path("churnRisk").isNumber()).isTrue();
+    }
+
+    /* ======================= 评审后的口径与权限修正 ======================= */
+
+    @Test
+    @DisplayName("净支付要扣掉真正退出去的钱，不能只看订单实付")
+    void netPaidSubtractsRefunds() {
+        VenueEntity venue = newVenue("PERSONA-REFUND");
+        MemberEntity m = newMember(venue, "退款会员", "FAT_LOSS");
+        paidOrder(venue, m, "2000.00");
+
+        assertThat(personaService.recompute(m.getId()).getNetPaidCents())
+                .as("先确认基准是订单实付").isEqualTo(200000L);
+
+        refundRow(venue, m, 80000L, "PAID");
+        assertThat(personaService.recompute(m.getId()).getNetPaidCents())
+                .as("已登记支付的退款必须冲减").isEqualTo(120000L);
+
+        // 只是申请/审核通过、钱还没出去的，不该冲减
+        refundRow(venue, m, 50000L, "PENDING");
+        assertThat(personaService.recompute(m.getId()).getNetPaidCents())
+                .as("未支付的退款不影响净支付").isEqualTo(120000L);
+    }
+
+    @Test
+    @DisplayName("门禁入场也算到店，自己练的会员不该被判成沉默")
+    void gateEntryCountsAsVisit() {
+        VenueEntity venue = newVenue("PERSONA-GATE");
+        MemberEntity m = newMember(venue, "自主训练会员", "FAT_LOSS");
+
+        var gate = new com.gym.fitness.module.commercial.entity.AccessGrantEntity();
+        gate.setMemberId(m.getId());
+        gate.setVenueId(venue.getId());
+        gate.setToken("tok-" + UUID.randomUUID());
+        gate.setIssuedAt(LocalDateTime.now().minusDays(2));
+        gate.setExpiresAt(LocalDateTime.now().minusDays(2).plusSeconds(60));
+        gate.setUsedAt(LocalDateTime.now().minusDays(2));
+        gate.setUsedVenueId(venue.getId());
+        accessGrants.saveAndFlush(gate);
+
+        var p = personaService.recompute(m.getId());
+        assertThat(p.getVisitCount30d()).as("门禁入场要计入近 30 天到店").isGreaterThanOrEqualTo(1);
+        assertThat(p.getDaysSinceLastVisit()).as("最近一次到店应取自门禁").isLessThanOrEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("剩余价值取价值账余额，不是当初的订单实付")
+    void remainingValueComesFromValueAccount() {
+        VenueEntity venue = newVenue("PERSONA-VALUE");
+        MemberEntity m = newMember(venue, "价值账会员", "FAT_LOSS");
+        var order = paidOrder(venue, m, "1000.00");
+        var product = product(venue, "价值账课程包");
+        var ent = entitlement(venue, m, product.getId(), order.getId());
+
+        // 还没上过课、也没有价值账户：退回订单实付（历史数据的折中）
+        assertThat(personaService.recompute(m.getId()).getRemainingValueCents())
+                .as("没有价值账户时退回订单实付").isEqualTo(100000L);
+
+        var account = new com.gym.fitness.module.finance.entity.EntitlementValueAccountEntity();
+        account.setEntitlementId(ent.getId());
+        account.setMemberId(m.getId());
+        account.setVenueId(venue.getId());
+        account.setBalanceCents(30000L);
+        valueAccounts.saveAndFlush(account);
+
+        assertThat(personaService.recompute(m.getId()).getRemainingValueCents())
+                .as("有价值账户时以余额为准（已上过的课要扣掉）").isEqualTo(30000L);
+    }
+
+    @Test
+    @DisplayName("按编号读画像也要守门店范围，不能越权看他店会员")
+    void personaDetailIsScopedToVenue() throws Exception {
+        VenueEntity mine = newVenue("PERSONA-SCOPE-A");
+        VenueEntity other = newVenue("PERSONA-SCOPE-B");
+        SysUserEntity manager = account("MANAGER", mine.getId());
+        MemberEntity victim = newMember(other, "他店会员", "FAT_LOSS");
+
+        assertThat(code(get("/api/v1/persona/" + victim.getId()), manager))
+                .as("跨店读画像必须被拒").isEqualTo(1003);
+        assertThat(code(post("/api/v1/persona/" + victim.getId() + "/refresh"), manager))
+                .as("跨店触发重算也要被拒").isEqualTo(1003);
+    }
+
+    @Test
+    @DisplayName("活动详情要守门店范围，发放要守活动起止时间")
+    void campaignDetailScopeAndIssueWindow() throws Exception {
+        VenueEntity venue = newVenue("PERSONA-CAMP");
+        SysUserEntity manager = account("MANAGER", venue.getId());
+        SysUserEntity outsider = account("MANAGER", newVenue("PERSONA-CAMP-OUT").getId());
+        seedAudience(venue, 2);
+        CouponTemplateEntity coupon = couponTemplate(venue.getId());
+
+        long id = ok(post("/api/v1/admin/campaigns"), manager, Map.of(
+                "name", "未来活动",
+                "type", "CUSTOM",
+                "startAt", LocalDateTime.now().plusDays(2).toString(),
+                "endAt", LocalDateTime.now().plusDays(10).toString(),
+                "audience", Map.of("stage", "NEW"),
+                "couponTemplateId", coupon.getId())).path("id").asLong();
+
+        assertThat(code(get("/api/v1/admin/campaigns/" + id), outsider))
+                .as("跨店读活动详情必须被拒").isEqualTo(1003);
+
+        ok(post("/api/v1/admin/campaigns/" + id + "/activate"), manager, Map.of());
+        JsonNode issued = call(post("/api/v1/admin/campaigns/" + id + "/issue"), manager, Map.of());
+        assertThat(issued.path("code").asInt()).as("活动未开始不该能发券").isNotZero();
+        assertThat(issued.path("message").asText()).contains("还没开始");
+    }
+
+    private SalesOrderEntity paidOrder(VenueEntity venue, MemberEntity m, String amount) {
+        var o = new SalesOrderEntity();
+        o.setOrderNo(UUID.randomUUID().toString());
+        o.setOrderType("NEW");
+        o.setMemberId(m.getId());
+        o.setProductId(product(venue, "画像口径商品").getId());
+        o.setVenueId(venue.getId());
+        o.setOriginalAmount(new BigDecimal(amount));
+        o.setPaidAmount(new BigDecimal(amount));
+        o.setStatus("PAID");
+        o.setPaidAt(LocalDateTime.now().minusDays(10));
+        return orders.saveAndFlush(o);
+    }
+
+    private void refundRow(VenueEntity venue, MemberEntity m, long amountCents, String status) {
+        var r = new com.gym.fitness.module.finance.entity.RefundApplicationEntity();
+        r.setRefundNo("RF-" + UUID.randomUUID());
+        r.setEntitlementId(1L);
+        r.setMemberId(m.getId());
+        r.setVenueId(venue.getId());
+        r.setAmountCents(amountCents);
+        r.setStatus(status);
+        r.setReason("测试");
+        r.setRequestedBy(1L);
+        r.setIdempotencyKey(UUID.randomUUID().toString());
+        r.setRequestFingerprint(UUID.randomUUID().toString());
+        r.setRequestedAt(LocalDateTime.now().minusDays(3));
+        refunds.saveAndFlush(r);
+    }
+
+    private com.gym.fitness.module.commercial.entity.MembershipProductEntity product(VenueEntity venue, String name) {
+        var p = new com.gym.fitness.module.commercial.entity.MembershipProductEntity();
+        p.setName(name);
+        p.setCategory("PACKAGE");
+        p.setProductType("PRIVATE_PACKAGE");
+        p.setValidityDays(90);
+        p.setTotalUses(10);
+        p.setPrice(new BigDecimal("1000"));
+        p.setVenueId(venue.getId());
+        p.setStatus("ACTIVE");
+        p.setAccessAllowed(false);
+        return products.saveAndFlush(p);
+    }
+
+    private MemberEntitlementEntity entitlement(VenueEntity venue, MemberEntity m, Long productId, Long orderId) {
+        var e = new MemberEntitlementEntity();
+        e.setEntitlementNo(UUID.randomUUID().toString());
+        e.setMemberId(m.getId());
+        e.setProductId(productId);
+        e.setSourceOrderId(orderId);
+        e.setVenueId(venue.getId());
+        e.setValidFrom(LocalDate.now().minusDays(5));
+        e.setValidUntil(LocalDate.now().plusDays(60));
+        e.setTotalUses(10);
+        e.setRemainingUses(10);
+        e.setStatus("ACTIVE");
+        return entitlements.saveAndFlush(e);
     }
 
     /* ======================= 辅助 ======================= */

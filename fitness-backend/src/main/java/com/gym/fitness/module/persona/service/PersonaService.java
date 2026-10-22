@@ -38,6 +38,10 @@ public class PersonaService {
     private final PersonaSourceRepository source;
     private final MemberPersonaRepository personaRepository;
     private final MemberPersonaTagRepository tagRepository;
+    /** 退款/价值账/门禁：画像的金额与到店必须复用这些权威口径，不能自己另算一套。 */
+    private final com.gym.fitness.module.finance.repository.RefundApplicationRepository refundRepository;
+    private final com.gym.fitness.module.finance.repository.EntitlementValueAccountRepository valueAccountRepository;
+    private final com.gym.fitness.module.commercial.repository.AccessGrantRepository accessGrantRepository;
     private final ObjectMapper json;
 
     /* ================= 计算 ================= */
@@ -53,7 +57,8 @@ public class PersonaService {
         List<MemberEntitlementEntity> entitlements = source.entitlements(memberId);
         List<BodyMeasurementEntity> measures = source.measurements(memberId);
 
-        // 累计实付：已支付的订单；退款以负数订单或反向冲减体现
+        // 累计实付：已支付订单 **减去已退款**。
+        // 只加订单不扣退款会把退过钱的会员算成高价值，直接推错人群。
         long netPaidCents = 0L;
         int orderCount = 0;
         Map<Long, Long> paidByOrder = new HashMap<>();
@@ -64,27 +69,44 @@ public class PersonaService {
             paidByOrder.put(o.getId(), cents);
             if (cents > 0) orderCount++;
         }
+        long refundedCents = 0L;
+        for (var r : refundRepository.findByMemberIdOrderByIdDesc(memberId)) {
+            // 只有真正登记退款的（PAID）才冲减；PENDING/APPROVED 只是意向我，钱还没出去
+            if ("PAID".equals(r.getStatus())) refundedCents += r.getAmountCents();
+        }
+        netPaidCents -= refundedCents;
 
-        int attended = 0, cancelled = 0, noShow = 0, v30 = 0, v90 = 0;
+        int attended = 0, cancelled = 0, noShow = 0;
+        LocalDateTime last = source.lastCheckIn(memberId);
+        // 到店 = 上课签到 ∪ 门禁入场，按“天”去重。
+        // 只算课程签到会把「每天来自己练、但很少上课」的会员判成沉默，进而推错人群。
+        Set<LocalDate> visitDays = new HashSet<>();
         for (BookingEntity b : bookings) {
             if (b.getCheckedInAt() != null) {
                 attended++;
-                long d = ChronoUnit.DAYS.between(b.getCheckedInAt(), today.atTime(23, 59));
-                if (d <= 30) v30++;
-                if (d <= 90) v90++;
+                visitDays.add(b.getCheckedInAt().toLocalDate());
+                if (last == null || b.getCheckedInAt().isAfter(last)) last = b.getCheckedInAt();
             } else if (b.getCancelledAt() != null) {
                 cancelled++;
             } else if (b.getStatus() != null && b.getStatus().contains("NO_SHOW")) {
                 noShow++;
             }
         }
-        long visits60 = bookings.stream()
-                .filter(b -> b.getCheckedInAt() != null)
-                .filter(b -> ChronoUnit.DAYS.between(b.getCheckedInAt(), today.atTime(23, 59)) <= 60)
-                .count();
+        for (var g : accessGrantRepository.findByMemberIdAndUsedAtIsNotNullOrderByUsedAtDesc(memberId)) {
+            if (g.getUsedAt() == null) continue;
+            visitDays.add(g.getUsedAt().toLocalDate());
+            if (last == null || g.getUsedAt().isAfter(last)) last = g.getUsedAt();
+        }
+        int v30 = 0, v90 = 0;
+        long visits60 = 0;
+        for (LocalDate d : visitDays) {
+            long gap = ChronoUnit.DAYS.between(d, today);
+            if (gap <= 30) v30++;
+            if (gap <= 60) visits60++;
+            if (gap <= 90) v90++;
+        }
 
         Integer daysSince = null;
-        LocalDateTime last = source.lastCheckIn(memberId);
         if (last != null) {
             daysSince = (int) Math.max(0, ChronoUnit.DAYS.between(last.toLocalDate(), today));
         }
@@ -92,6 +114,12 @@ public class PersonaService {
         int activeEntitlements = 0;
         long remainingValueCents = 0L;
         LocalDate nearestExpiry = null;
+        // 剩余价值用**精确价值账的余额**，不是当初的订单金额：
+        // 权益已经上过几次课、退过多少次款，余额都会跟着变，拿实付顶上一定高估。
+        Map<Long, Long> balanceByEntitlement = new HashMap<>();
+        for (var a : valueAccountRepository.findByMemberId(memberId)) {
+            balanceByEntitlement.put(a.getEntitlementId(), a.getBalanceCents());
+        }
         for (MemberEntitlementEntity e : entitlements) {
             boolean active = "ACTIVE".equals(e.getStatus())
                     && (e.getValidUntil() == null || !e.getValidUntil().isBefore(today));
@@ -100,8 +128,14 @@ public class PersonaService {
             if (e.getValidUntil() != null && (nearestExpiry == null || e.getValidUntil().isBefore(nearestExpiry))) {
                 nearestExpiry = e.getValidUntil();
             }
-            Long paid = paidByOrder.get(e.getSourceOrderId());
-            if (paid != null) remainingValueCents += paid;
+            Long balance = balanceByEntitlement.get(e.getId());
+            if (balance != null) {
+                remainingValueCents += Math.max(0L, balance);
+            } else {
+                // 没有价值账户的历史权益（迁移前数据）只能退回订单实付，属于已知折中
+                Long paid = paidByOrder.get(e.getSourceOrderId());
+                if (paid != null) remainingValueCents += paid;
+            }
         }
         Integer daysToExpiry = nearestExpiry == null ? null
                 : (int) ChronoUnit.DAYS.between(today, nearestExpiry);
@@ -254,13 +288,27 @@ public class PersonaService {
      */
     @Transactional
     public PersonaView detail(Long memberId) {
+        return detail(memberId, null);
+    }
+
+    /**
+     * 会员画像详情。
+     *
+     * <p>{@code scopedVenueId} 非空时校验这个会员确实属于该门店——
+     * 列表接口有门店筛选，但详情按编号读，不校验就等于可以拿编号越权看他店会员。</p>
+     */
+    public PersonaView detail(Long memberId, Long scopedVenueId) {
+        MemberEntity m = memberRepository.findById(memberId)
+                .orElseThrow(() -> new BusinessException(com.gym.fitness.common.constant.ErrorCode.NOT_FOUND, "会员不存在"));
+        if (scopedVenueId != null && !scopedVenueId.equals(m.getVenueId())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.FORBIDDEN, "不能查看其它门店会员的画像");
+        }
         MemberPersonaEntity p = personaRepository.findByMemberId(memberId).orElse(null);
         if (p == null) {
             recompute(memberId);
             p = personaRepository.findByMemberId(memberId)
                     .orElseThrow(() -> new BusinessException(com.gym.fitness.common.constant.ErrorCode.NOT_FOUND, "画像不存在"));
         }
-        MemberEntity m = memberRepository.findById(memberId).orElse(null);
         List<MemberPersonaTagEntity> tagRows = tagRepository.findByMemberId(memberId);
         List<TagView> tags = tagRows.stream().map(t -> new TagView(t.getTagCode(), t.getTagType(), label(t.getTagCode()))).toList();
 

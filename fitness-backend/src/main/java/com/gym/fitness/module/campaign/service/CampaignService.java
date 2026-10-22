@@ -20,6 +20,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.*;
 
 /**
@@ -101,10 +102,10 @@ public class CampaignService {
         return out;
     }
 
+    /** 门店范围非空时校验归属，避免按编号读到他店活动。 */
     @Transactional(readOnly = true)
-    public CampaignView detail(Long id) {
-        return view(campaigns.findById(id)
-                .orElseThrow(() -> new BusinessException(com.gym.fitness.common.constant.ErrorCode.NOT_FOUND, "活动不存在")));
+    public CampaignView detail(Long id, Long venueId) {
+        return view(require(id, venueId));
     }
 
     private CampaignView view(CampaignEntity c) {
@@ -195,6 +196,16 @@ public class CampaignService {
         if (c.getCouponTemplateId() == null) {
             throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED, "请先为该活动绑定优惠券");
         }
+        // 活动时间之外不该再发券：券的有效期是另一回事，活动自己也有起止
+        LocalDateTime now = LocalDateTime.now();
+        if (c.getStartAt() != null && now.isBefore(c.getStartAt())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "活动还没开始（" + c.getStartAt().toString().replace('T', ' ').substring(0, 16) + " 开始），不能发放");
+        }
+        if (c.getEndAt() != null && now.isAfter(c.getEndAt())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "活动已过结束时间，请先结束活动；避免继续向已失效的活动发券");
+        }
         // 预览只给前 20 条样例，发放必须自己取全量人群（上限 MAX_AUDIENCE）
         AudienceRule rule = parseRule(c.getAudienceRule());
         var page = personaService.search(c.getVenueId(), rule.stage(), rule.minScore(),
@@ -219,8 +230,13 @@ public class CampaignService {
             rows.add(row);
         }
         issues.saveAll(rows);
-        return new IssueResult(issued, all.size() - pending.size(),
-                "已向 " + pending.size() + " 人发放 " + issued + " 张券");
+        String message = "已向 " + pending.size() + " 人发放 " + issued + " 张券";
+        // 人群是发放时重新算的：和「开始活动」时确认的人数不一致要说清楚，别让人以为发给了同一批
+        int confirmed = c.getAudienceCount() == null ? 0 : c.getAudienceCount();
+        if (confirmed > 0 && all.size() != confirmed) {
+            message += "（人群已变化：确认时 " + confirmed + " 人，现在 " + all.size() + " 人）";
+        }
+        return new IssueResult(issued, all.size() - pending.size(), message);
     }
 
     @Transactional

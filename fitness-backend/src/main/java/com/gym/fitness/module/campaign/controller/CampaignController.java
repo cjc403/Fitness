@@ -31,7 +31,7 @@ public class CampaignController {
     @GetMapping("/{id}")
     @PreAuthorize("hasAuthority('COUPON_READ')")
     public Result<CampaignView> detail(@PathVariable Long id) {
-        return Result.success(service.detail(id));
+        return Result.success(service.detail(id, scopedVenue()));
     }
 
     /** 发放名单：谁领了、谁用了。 */

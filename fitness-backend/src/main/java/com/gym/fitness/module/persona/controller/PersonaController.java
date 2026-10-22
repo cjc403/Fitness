@@ -27,7 +27,7 @@ public class PersonaController {
     @GetMapping("/{memberId}")
     @PreAuthorize("hasAuthority('MEMBER_READ')")
     public Result<PersonaView> detail(@PathVariable Long memberId) {
-        return Result.success(service.detail(memberId));
+        return Result.success(service.detail(memberId, scopedVenue()));
     }
 
     /** 人群筛选：阶段 / 最低分 / 风险下限 / 未到店天数 / 标签。活动的人群选择复用这里。 */
@@ -54,8 +54,10 @@ public class PersonaController {
     @PostMapping("/{memberId}/refresh")
     @PreAuthorize("hasAuthority('MEMBER_WRITE')")
     public Result<PersonaView> refresh(@PathVariable Long memberId) {
+        // 先校验归属再重算：否则任何人都能按编号触发他店会员的重算
+        service.detail(memberId, scopedVenue());
         service.recompute(memberId);
-        return Result.success(service.detail(memberId));
+        return Result.success(service.detail(memberId, scopedVenue()));
     }
 
     /** 全量重建：超管可传 venueId，店长只能重建本店。 */
