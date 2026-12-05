@@ -71,6 +71,9 @@ cd fitness-frontend && npm install && npm run dev   # 前端
 
 打开 <http://localhost:5173/login>，演示账号口令统一为 **`password`**（例如 `admin`）。
 
+> 该脚本优先使用开发者本机自带的 `.tools\` 工具链；从 GitHub 下载的压缩包不含 `.tools\`，
+> 因此需要本机已安装 **JDK 17+ 与 Maven**，脚本会自动改用 PATH 里的 `java` / `mvn`。
+
 **方式二：贴近生产（PostgreSQL）**
 
 在本机 5433 端口准备 PostgreSQL 18，然后双击仓库根目录的 `start.bat`：它会检查依赖、初始化数据库、启动前后端并打开浏览器。
