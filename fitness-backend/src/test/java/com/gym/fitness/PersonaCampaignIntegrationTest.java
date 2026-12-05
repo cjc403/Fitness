@@ -22,14 +22,16 @@ import com.gym.fitness.module.persona.repository.MemberPersonaRepository;
 import com.gym.fitness.module.persona.repository.MemberPersonaTagRepository;
 import com.gym.fitness.module.persona.service.PersonaService;
 import com.gym.fitness.security.JwtTokenProvider;
+import com.gym.fitness.security.UserDetailsImpl;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -40,8 +42,10 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -56,11 +60,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "app.ai.enabled=false",
         "fitness.operations.enabled=false"})
 @AutoConfigureMockMvc
-@Transactional
 class PersonaCampaignIntegrationTest {
+    // 刻意不加类级 @Transactional：真实 HTTP 请求没有测试事务兜底。
+    // 这既复现 F01，也避免外层事务掩盖并发/独立事务问题。
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
+    @Autowired org.springframework.jdbc.core.JdbcTemplate jdbc;
     @Autowired VenueRepository venues;
     @Autowired RoleRepository roles;
     @Autowired SysUserRepository users;
@@ -76,6 +82,8 @@ class PersonaCampaignIntegrationTest {
     @Autowired com.gym.fitness.module.commercial.repository.SalesOrderRepository orders;
     @Autowired com.gym.fitness.module.finance.repository.RefundApplicationRepository refunds;
     @Autowired com.gym.fitness.module.commercial.repository.AccessGrantRepository accessGrants;
+    @Autowired com.gym.fitness.module.commercial.repository.AccessRecordRepository accessRecords;
+    @Autowired com.gym.fitness.module.coupon.repository.MemberCouponRepository memberCoupons;
     @Autowired com.gym.fitness.module.finance.repository.EntitlementValueAccountRepository valueAccounts;
     @Autowired com.gym.fitness.module.commercial.repository.MembershipProductRepository products;
     @Autowired com.gym.fitness.module.commercial.repository.MemberEntitlementRepository entitlements;
@@ -348,20 +356,52 @@ class PersonaCampaignIntegrationTest {
     void gateEntryCountsAsVisit() {
         VenueEntity venue = newVenue("PERSONA-GATE");
         MemberEntity m = newMember(venue, "自主训练会员", "FAT_LOSS");
-
-        var gate = new com.gym.fitness.module.commercial.entity.AccessGrantEntity();
-        gate.setMemberId(m.getId());
-        gate.setVenueId(venue.getId());
-        gate.setToken("tok-" + UUID.randomUUID());
-        gate.setIssuedAt(LocalDateTime.now().minusDays(2));
-        gate.setExpiresAt(LocalDateTime.now().minusDays(2).plusSeconds(60));
-        gate.setUsedAt(LocalDateTime.now().minusDays(2));
-        gate.setUsedVenueId(venue.getId());
-        accessGrants.saveAndFlush(gate);
+        accessRecord(venue, m, "IN", LocalDateTime.now().minusDays(2));
 
         var p = personaService.recompute(m.getId());
         assertThat(p.getVisitCount30d()).as("门禁入场要计入近 30 天到店").isGreaterThanOrEqualTo(1);
         assertThat(p.getDaysSinceLastVisit()).as("最近一次到店应取自门禁").isLessThanOrEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("离场扫码不算到店；方向未知的历史数据也不默认成 IN")
+    void exitScanAloneDoesNotCountAsVisit() {
+        VenueEntity venue = newVenue("PERSONA-EXIT");
+        MemberEntity m = newMember(venue, "只扫离场会员", "FAT_LOSS");
+        accessRecord(venue, m, "OUT", LocalDateTime.now().minusDays(1));
+
+        var p = personaService.recompute(m.getId());
+        assertThat(p.getVisitCount30d()).as("只有离场不能算到店").isZero();
+        assertThat(p.getDaysSinceLastVisit()).isNull();
+    }
+
+    private void accessRecord(VenueEntity venue, MemberEntity m, String direction, LocalDateTime at) {
+        var record = new com.gym.fitness.module.commercial.entity.AccessRecordEntity();
+        record.setMemberId(m.getId());
+        record.setVenueId(venue.getId());
+        record.setDirection(direction);
+        record.setResult("APPROVED");
+        record.setReason("IN".equals(direction) ? "入场成功" : "离场成功");
+        record.setAccessTokenMasked("MASKED");
+        accessRecords.saveAndFlush(record);
+        // scannedAt 是 @CreationTimestamp，测试里用 JDBC 回填到指定时间。
+        jdbc.update("update access_record set scanned_at = ? where id = ?", at, record.getId());
+    }
+
+    /** 服务层直接调用时需要与真实请求一样的登录身份与门店上下文。 */
+    private void loginAs(SysUserEntity user) {
+        UserDetailsImpl principal = new UserDetailsImpl();
+        principal.setId(user.getId());
+        principal.setUsername(user.getUsername());
+        principal.setRole(user.getRole().getCode());
+        principal.setOrganizationId(user.getVenueId());
+        principal.setEnabled(true);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(principal, null, List.of()));
+    }
+
+    private void logout() {
+        SecurityContextHolder.clearContext();
     }
 
     @Test
@@ -428,12 +468,316 @@ class PersonaCampaignIntegrationTest {
         assertThat(issued.path("message").asText()).contains("还没开始");
     }
 
+    /* ======================= 体检修复回归：F01–F08、F15、F16 ======================= */
+
+    @Test
+    @DisplayName("F01 真实 scoped HTTP 首次读取无画像会员：无外层事务也能补算，主表与标签一致")
+    void personaDetailThroughScopedHttpCreatesCompletePersona() throws Exception {
+        VenueEntity venue = newVenue("PERSONA-HTTP");
+        SysUserEntity manager = account("MANAGER", venue.getId());
+        MemberEntity m = newMember(venue, "HTTP 首次画像", "FAT_LOSS");
+        assertThat(personas.findByMemberId(m.getId())).isEmpty();
+
+        JsonNode first = ok(get("/api/v1/persona/" + m.getId()), manager, null);
+        assertThat(first.path("memberId").asLong()).isEqualTo(m.getId());
+        assertThat(first.path("compositeScore").asInt()).isBetween(0, 100);
+        assertThat(first.path("tags")).isNotEmpty();
+        assertThat(first.path("algorithmVersion").asText()).isEqualTo(PersonaService.ALGORITHM_VERSION);
+        assertThat(first.path("fresh").asBoolean()).isTrue();
+
+        // 主表已落库且不是半成品：指标快照、标签与返回值一致。
+        var saved = personas.findByMemberId(m.getId()).orElseThrow();
+        assertThat(saved.getMetricsJson()).isNotBlank();
+        assertThat(saved.getComputedAt()).isNotNull();
+        assertThat(personaTags.findByMemberId(m.getId())).hasSameSizeAs(
+                first.path("tags").findValues("code"));
+
+        // 连续读取触发的是“读”而不是重复插入，不能撞 member_persona 唯一约束。
+        JsonNode second = ok(get("/api/v1/persona/" + m.getId()), manager, null);
+        assertThat(second.path("compositeScore").asInt()).isEqualTo(first.path("compositeScore").asInt());
+
+        // 跨店仍拒绝，不能为了修 F01 放开范围。
+        SysUserEntity outsider = account("MANAGER", newVenue("PERSONA-HTTP-OUT").getId());
+        assertThat(code(get("/api/v1/persona/" + m.getId()), outsider)).isEqualTo(1003);
+
+        // 不存在的会员走失败路径，不能留下任何画像行。
+        assertThat(code(get("/api/v1/persona/99999999"), manager)).isEqualTo(1004);
+        assertThat(personas.findByMemberId(99999999L)).isEmpty();
+    }
+
+    /* ======================= 体检修复回归：F05–F08、F15、F16 ======================= */
+
+    @Test
+    @DisplayName("F05 活动复盘只统计本活动发出的券，普通渠道同模板券不算进来")
+    void campaignOnlyCountsItsOwnCoupons() {
+        VenueEntity venue = newVenue("CAMP-ATTRIBUTION");
+        MemberEntity m = newMember(venue, "归因会员", "FAT_LOSS");
+        personaService.recompute(m.getId());
+        CouponTemplateEntity couponTemplate = couponTemplate(venue.getId());
+        var manager = account("MANAGER", venue.getId());
+        loginAs(manager);
+        try {
+            var created = campaignService.create(venue.getId(), manager.getId(),
+                    new com.gym.fitness.module.campaign.dto.CampaignDtos.CampaignRequest(
+                            "归因活动", "CUSTOM", LocalDateTime.now().minusHours(1), LocalDateTime.now().plusDays(5),
+                            new com.gym.fitness.module.campaign.dto.CampaignDtos.AudienceRule("NEW", null, null, null, null),
+                            couponTemplate.getId(), null));
+            campaignService.activate(created.id(), venue.getId());
+            campaignService.issue(created.id(), venue.getId());
+
+            var campaignCoupon = memberCoupons.findById(issues.findByCampaignId(created.id()).get(0).getMemberCouponId())
+                    .orElseThrow();
+            // 普通渠道再发一张同模板券并核销：它不属于活动。
+            var direct = new com.gym.fitness.module.coupon.entity.MemberCouponEntity();
+            direct.setCouponTemplateId(couponTemplate.getId());
+            direct.setMemberId(m.getId());
+            direct.setVenueId(venue.getId());
+            direct.setCode("DIRECT-" + UUID.randomUUID().toString().substring(0, 12));
+            direct.setStatus("USED");
+            direct.setIssuedAt(LocalDateTime.now());
+            direct.setUsedAt(LocalDateTime.now());
+            direct.setValidFrom(LocalDate.now());
+            direct.setValidUntil(LocalDate.now().plusDays(30));
+            var directOrder = paidOrder(venue, m, "1000.00");
+            direct.setUsedOrderId(directOrder.getId());
+            memberCoupons.saveAndFlush(direct);
+
+            assertThat(campaignService.detail(created.id(), venue.getId()).usedCount())
+                    .as("普通渠道券不能算进活动核销").isZero();
+
+            var campaignOrder = paidOrder(venue, m, "800.00");
+            campaignCoupon.setStatus("USED");
+            campaignCoupon.setUsedAt(LocalDateTime.now());
+            campaignCoupon.setUsedOrderId(campaignOrder.getId());
+            memberCoupons.saveAndFlush(campaignCoupon);
+
+            assertThat(campaignService.detail(created.id(), venue.getId()).usedCount())
+                    .as("本活动绑定的券核销后才计数").isEqualTo(1);
+        } finally {
+            logout();
+        }
+    }
+
+    @Test
+    @DisplayName("F06 活动净收按整数分扣除已支付退款；未完成退款不扣、不重复扣")
+    void campaignNetRevenueSubtractsOnlyCompletedRefunds() {
+        VenueEntity venue = newVenue("CAMP-NET");
+        MemberEntity full = newMember(venue, "全退会员", "FAT_LOSS");
+        MemberEntity partial = newMember(venue, "部分退会员", "FAT_LOSS");
+        personaService.recompute(full.getId());
+        personaService.recompute(partial.getId());
+        CouponTemplateEntity coupon = couponTemplate(venue.getId());
+        var manager = account("MANAGER", venue.getId());
+        loginAs(manager);
+        try {
+            var created = campaignService.create(venue.getId(), manager.getId(),
+                    new com.gym.fitness.module.campaign.dto.CampaignDtos.CampaignRequest(
+                            "净收活动", "CUSTOM", LocalDateTime.now().minusHours(1), LocalDateTime.now().plusDays(5),
+                            new com.gym.fitness.module.campaign.dto.CampaignDtos.AudienceRule("NEW", null, null, null, null),
+                            coupon.getId(), null));
+            campaignService.activate(created.id(), venue.getId());
+            campaignService.issue(created.id(), venue.getId());
+
+            var fullCoupon = memberCoupons.findById(issues.findByCampaignId(created.id()).stream()
+                    .filter(i -> i.getMemberId().equals(full.getId())).findFirst().orElseThrow().getMemberCouponId()).orElseThrow();
+            var partialCoupon = memberCoupons.findById(issues.findByCampaignId(created.id()).stream()
+                    .filter(i -> i.getMemberId().equals(partial.getId())).findFirst().orElseThrow().getMemberCouponId()).orElseThrow();
+
+            var fullOrder = paidOrder(venue, full, "1000.00");
+            fullCoupon.setStatus("USED"); fullCoupon.setUsedAt(LocalDateTime.now()); fullCoupon.setUsedOrderId(fullOrder.getId());
+            memberCoupons.saveAndFlush(fullCoupon);
+            var fullEntitlement = entitlement(venue, full, product(venue, "净收商品A").getId(), fullOrder.getId());
+            refundFor(venue, full, fullEntitlement.getId(), 100000L, "PAID");   // 全额退
+
+            var partialOrder = paidOrder(venue, partial, "500.00");
+            partialCoupon.setStatus("USED"); partialCoupon.setUsedAt(LocalDateTime.now()); partialCoupon.setUsedOrderId(partialOrder.getId());
+            memberCoupons.saveAndFlush(partialCoupon);
+            var partialEntitlement = entitlement(venue, partial, product(venue, "净收商品B").getId(), partialOrder.getId());
+            refundFor(venue, partial, partialEntitlement.getId(), 20000L, "PAID");  // 部分退 200
+            refundFor(venue, partial, partialEntitlement.getId(), 10000L, "PENDING"); // 未出账，不扣
+
+            assertThat(campaignService.detail(created.id(), venue.getId()).revenueCents())
+                    .as("(1000-1000) + (500-200) = 300 元").isEqualTo(30000L);
+        } finally {
+            logout();
+        }
+    }
+
+    @Test
+    @DisplayName("F07 人数相同但名单换人也不能静默发券，重新确认后才按新名单发放")
+    void campaignIssueRequiresReconfirmationWhenMembershipChanges() {
+        VenueEntity venue = newVenue("CAMP-SNAPSHOT");
+        MemberEntity a = newMember(venue, "名单A", "FAT_LOSS");
+        MemberEntity b = newMember(venue, "名单B", "FAT_LOSS");
+        personaService.recompute(a.getId());
+        personaService.recompute(b.getId());
+        CouponTemplateEntity coupon = couponTemplate(venue.getId());
+        var manager = account("MANAGER", venue.getId());
+        loginAs(manager);
+        try {
+            var created = campaignService.create(venue.getId(), manager.getId(),
+                    new com.gym.fitness.module.campaign.dto.CampaignDtos.CampaignRequest(
+                            "名单快照活动", "CUSTOM", LocalDateTime.now().minusHours(1), LocalDateTime.now().plusDays(5),
+                            new com.gym.fitness.module.campaign.dto.CampaignDtos.AudienceRule("NEW", null, null, null, null),
+                            coupon.getId(), null));
+            campaignService.activate(created.id(), venue.getId());
+
+            // B 不再匹配（改成稳定期），C 新匹配：人数仍是 2，但名单已经换人。
+            var bp = personas.findByMemberId(b.getId()).orElseThrow();
+            bp.setStage("STABLE");
+            personas.saveAndFlush(bp);
+            MemberEntity c = newMember(venue, "名单C", "FAT_LOSS");
+            personaService.recompute(c.getId());
+
+            assertThatThrownBy(() -> campaignService.issue(created.id(), venue.getId()))
+                    .isInstanceOf(com.gym.fitness.common.exception.BusinessException.class)
+                    .hasMessageContaining("人群自上次确认后已变化");
+
+            campaignService.reconfirm(created.id(), venue.getId());
+            var result = campaignService.issue(created.id(), venue.getId());
+            assertThat(result.issued()).isEqualTo(2);
+
+            var issuedMembers = campaignService.issuedMembers(created.id(), venue.getId()).stream()
+                    .map(r -> r.memberId()).toList();
+            assertThat(issuedMembers).contains(a.getId(), c.getId()).doesNotContain(b.getId());
+        } finally {
+            logout();
+        }
+    }
+
+    @Test
+    @DisplayName("F08 发放时重新核对总数：501 人在写入前拒绝，不静默只发前 500")
+    void campaignIssueRejectsAudienceGrowingAboveLimit() {
+        VenueEntity venue = newVenue("CAMP-LIMIT");
+        var manager = account("MANAGER", venue.getId());
+        CouponTemplateEntity coupon = couponTemplate(venue.getId());
+        for (int i = 0; i < 500; i++) {
+            rawPersona(venue, newMember(venue, "上限会员" + i, "FAT_LOSS"), "NEW");
+        }
+        loginAs(manager);
+        try {
+            var created = campaignService.create(venue.getId(), manager.getId(),
+                    new com.gym.fitness.module.campaign.dto.CampaignDtos.CampaignRequest(
+                            "上限活动", "CUSTOM", LocalDateTime.now().minusHours(1), LocalDateTime.now().plusDays(5),
+                            new com.gym.fitness.module.campaign.dto.CampaignDtos.AudienceRule("NEW", null, null, null, null),
+                            coupon.getId(), null));
+            campaignService.activate(created.id(), venue.getId());
+
+            rawPersona(venue, newMember(venue, "上限会员501", "FAT_LOSS"), "NEW");
+
+            assertThatThrownBy(() -> campaignService.issue(created.id(), venue.getId()))
+                    .isInstanceOf(com.gym.fitness.common.exception.BusinessException.class)
+                    .hasMessageContaining("超过单活动上限");
+            assertThat(issues.countByCampaignId(created.id())).as("超限时不能写入任何发放记录").isZero();
+        } finally {
+            logout();
+        }
+    }
+
+    @Test
+    @DisplayName("F16 草稿可编辑/绑券/取消；已开始活动不能再编辑")
+    void campaignDraftCanBeEditedBoundAndCancelled() throws Exception {
+        VenueEntity venue = newVenue("CAMP-DRAFT");
+        var manager = account("MANAGER", venue.getId());
+        MemberEntity m = newMember(venue, "草稿会员", "FAT_LOSS");
+        personaService.recompute(m.getId());
+        CouponTemplateEntity coupon = couponTemplate(venue.getId());
+
+        JsonNode draft = ok(post("/api/v1/admin/campaigns"), manager, Map.of(
+                "name", "未绑券草稿", "type", "CUSTOM",
+                "startAt", LocalDateTime.now().minusHours(1).toString(),
+                "endAt", LocalDateTime.now().plusDays(5).toString(),
+                "audience", Map.of("stage", "NEW")));
+        long id = draft.path("id").asLong();
+
+        JsonNode updated = ok(put("/api/v1/admin/campaigns/" + id), manager, Map.of(
+                "name", "已绑券草稿", "type", "CUSTOM",
+                "startAt", LocalDateTime.now().minusHours(1).toString(),
+                "endAt", LocalDateTime.now().plusDays(5).toString(),
+                "audience", Map.of("stage", "NEW"),
+                "couponTemplateId", coupon.getId(),
+                "version", draft.path("version").asLong()));
+        assertThat(updated.path("name").asText()).isEqualTo("已绑券草稿");
+        assertThat(updated.path("couponTemplateId").asLong()).isEqualTo(coupon.getId());
+
+        ok(post("/api/v1/admin/campaigns/" + id + "/activate"), manager, Map.of());
+        assertThat(code(put("/api/v1/admin/campaigns/" + id), manager, Map.of(
+                "name", "开始后改名", "startAt", LocalDateTime.now().toString(),
+                "endAt", LocalDateTime.now().plusDays(2).toString()))
+        ).as("已开始活动不允许编辑").isEqualTo(2600);
+
+        JsonNode second = ok(post("/api/v1/admin/campaigns"), manager, Map.of(
+                "name", "待取消草稿", "type", "CUSTOM",
+                "startAt", LocalDateTime.now().minusHours(1).toString(),
+                "endAt", LocalDateTime.now().plusDays(5).toString(),
+                "audience", Map.of("stage", "NEW")));
+        JsonNode cancelled = ok(post("/api/v1/admin/campaigns/" + second.path("id").asLong() + "/cancel"), manager, Map.of());
+        assertThat(cancelled.path("status").asText()).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    @DisplayName("F15 画像失效标记、算法版本与新鲜度字段可查询；详情按统一规则重算")
+    void personaFreshnessIsExplicitAndRecoversOnRead() {
+        VenueEntity venue = newVenue("PERSONA-FRESH");
+        MemberEntity m = newMember(venue, "新鲜度会员", "FAT_LOSS");
+        var first = personaService.recompute(m.getId());
+        assertThat(first.getAlgorithmVersion()).isEqualTo(PersonaService.ALGORITHM_VERSION);
+        assertThat(first.getStale()).isFalse();
+
+        personaService.markStale(m.getId(), "课程签到");
+        var staleRow = personas.findByMemberId(m.getId()).orElseThrow();
+        assertThat(PersonaService.freshness(staleRow)).contains("课程签到");
+        var staleCard = personaService.search(venue.getId(), null, null, null, null, null,
+                org.springframework.data.domain.PageRequest.of(0, 10)).getContent().get(0);
+        assertThat(staleCard.fresh()).isFalse();
+        assertThat(personaService.overview(venue.getId()).staleCount()).isGreaterThanOrEqualTo(1);
+
+        var afterRead = personaService.detail(m.getId(), venue.getId());
+        assertThat(afterRead.fresh()).as("读取详情后应重算为最新").isTrue();
+        assertThat(afterRead.staleReason()).isNull();
+
+        // 算法版本不一致的旧画像必须被识别为过期。
+        var row = personas.findByMemberId(m.getId()).orElseThrow();
+        row.setAlgorithmVersion("legacy");
+        personas.saveAndFlush(row);
+        assertThat(PersonaService.freshness(row)).contains("算法已升级");
+    }
+
+    private void rawPersona(VenueEntity venue, MemberEntity member, String stage) {
+        var p = new com.gym.fitness.module.persona.entity.MemberPersonaEntity();
+        p.setMemberId(member.getId());
+        p.setVenueId(venue.getId());
+        p.setStage(stage);
+        p.setCompositeScore(50);
+        p.setChurnRisk(10);
+        p.setComputedAt(LocalDateTime.now());
+        p.setAlgorithmVersion(PersonaService.ALGORITHM_VERSION);
+        p.setStale(false);
+        personas.saveAndFlush(p);
+    }
+
+    private void refundFor(VenueEntity venue, MemberEntity m, Long entitlementId, long amountCents, String status) {
+        var r = new com.gym.fitness.module.finance.entity.RefundApplicationEntity();
+        r.setRefundNo("RF-" + UUID.randomUUID());
+        r.setEntitlementId(entitlementId);
+        r.setMemberId(m.getId());
+        r.setVenueId(venue.getId());
+        r.setAmountCents(amountCents);
+        r.setStatus(status);
+        r.setReason("测试");
+        r.setRequestedBy(1L);
+        r.setIdempotencyKey(UUID.randomUUID().toString());
+        r.setRequestFingerprint(UUID.randomUUID().toString());
+        r.setRequestedAt(LocalDateTime.now().minusDays(3));
+        refunds.saveAndFlush(r);
+    }
+
     private SalesOrderEntity paidOrder(VenueEntity venue, MemberEntity m, String amount) {
         var o = new SalesOrderEntity();
         o.setOrderNo(UUID.randomUUID().toString());
         o.setOrderType("NEW");
         o.setMemberId(m.getId());
-        o.setProductId(product(venue, "画像口径商品").getId());
+        o.setProductId(product(venue, "画像口径商品-" + UUID.randomUUID().toString().substring(0, 8)).getId());
         o.setVenueId(venue.getId());
         o.setOriginalAmount(new BigDecimal(amount));
         o.setPaidAmount(new BigDecimal(amount));
@@ -508,6 +852,11 @@ class PersonaCampaignIntegrationTest {
     private int code(org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder builder,
                      SysUserEntity user) throws Exception {
         return call(builder, user, Map.of()).path("code").asInt();
+    }
+
+    private int code(org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder builder,
+                     SysUserEntity user, Object body) throws Exception {
+        return call(builder, user, body).path("code").asInt();
     }
 
     private VenueEntity newVenue(String prefix) {

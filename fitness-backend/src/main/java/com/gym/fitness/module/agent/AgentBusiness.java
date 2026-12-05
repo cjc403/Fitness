@@ -84,6 +84,8 @@ public class AgentBusiness {
    row.put("memberId",c.memberId());row.put("memberNo",c.memberNo());row.put("memberName",c.memberName());
    row.put("stage",c.stageLabel());row.put("compositeScore",c.compositeScore());
    row.put("churnRisk",c.churnRisk());row.put("daysSinceLastVisit",c.daysSinceLastVisit());
+   row.put("fresh",c.fresh());row.put("computedAt",c.computedAt());row.put("staleReason",c.staleReason());
+   row.put("lastRefreshAttemptAt",c.lastRefreshAttemptAt());row.put("lastRefreshError",c.lastRefreshError());
    row.put("netPaidYuan",java.math.BigDecimal.valueOf(c.netPaidCents()).movePointLeft(2));
    row.put("tags",c.tags().stream().map(t->t.label()).toList());
    rows.add(row);

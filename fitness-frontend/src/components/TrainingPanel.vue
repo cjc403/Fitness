@@ -17,7 +17,7 @@
       </ul>
       <p class="guide-line">4 条都齐了但这里仍是 0 条，说明还没有会员预约私教课。</p>
     </section>
-    <div class="metrics"><article><span>已预占</span><strong>{{ count('RESERVED') }}</strong></article><article><span>待会员签课</span><strong>{{ count('PENDING') }}</strong></article><article><span>已正式消课</span><strong>{{ count('CONFIRMED') }}</strong></article><article v-if="!isMember"><span>签课产值 / 提成</span><strong>¥{{ money(revenue) }} / ¥{{ money(commission) }}</strong></article></div>
+    <div class="metrics"><article><span>已预占</span><strong>{{ count('RESERVED') }}</strong></article><article><span>待会员签课</span><strong>{{ count('PENDING') }}</strong></article><article><span>已正式消课</span><strong>{{ count('CONFIRMED') }}</strong></article><article v-if="canReadSettlements"><span>签课产值 / 提成</span><strong>¥{{ money(revenue) }} / ¥{{ money(commission) }}</strong></article></div>
     <el-alert v-if="failed" title="记录加载失败，未将失败请求显示为零数据。请点击刷新重试。" type="error" :closable="false" />
     <el-tabs v-else v-model="tab">
       <el-tab-pane label="签课记录" name="lessons">
@@ -28,7 +28,7 @@
           <el-table-column label="上课时间" min-width="160"><template #default="{row}">{{ dateTime(row.startTime) }}</template></el-table-column>
           <el-table-column label="状态" width="130"><template #default="{row}"><el-tag :type="row.status==='CONFIRMED'?'success':row.status==='PENDING'?'warning':'info'">{{ statusText(row.status) }}</el-tag></template></el-table-column>
           <el-table-column label="课时金额" width="115"><template #default="{row}">¥{{ money(row.unitPrice) }}<small v-if="['RESERVED','PENDING'].includes(row.status)">签课时确定金额</small></template></el-table-column>
-          <el-table-column v-if="!isMember" label="提成快照" width="120"><template #default="{row}">{{ row.commissionRate==null ? '尚未签课' : `${row.commissionRate}% / ¥${money(row.commissionAmount)}` }}</template></el-table-column>
+          <el-table-column v-if="canReadSettlements" label="提成快照" width="120"><template #default="{row}">{{ row.commissionRate==null ? '尚未签课' : `${row.commissionRate}% / ¥${money(row.commissionAmount)}` }}</template></el-table-column>
           <el-table-column label="操作" min-width="155"><template #default="{row}">
             <el-button v-if="isCoach&&row.status==='RESERVED'" link type="primary" :disabled="new Date(row.endTime)>new Date()||busy" @click="submit(row)">提交授课</el-button>
             <el-button v-if="isMember&&row.status==='PENDING'" type="primary" size="small" :disabled="busy" @click="confirm(row)">本人确认签课</el-button>
@@ -38,7 +38,7 @@
         </el-table>
         <el-empty v-if="!lessons.length&&!loading" description="暂无新关联私教预约；购买私教课包后预约私教即可开始" :image-size="70" />
       </el-tab-pane>
-      <el-tab-pane v-if="!isMember" label="提成规则与月结" name="settlements">
+      <el-tab-pane v-if="canReadSettlements" label="提成规则与月结" name="settlements">
         <p class="muted">默认提成为 40%，总部或店长可调整。签课后金额和比例不随规则修改而变化。当前月可生成、更新草稿，次月才可审核；月结单不是实际打款凭证。</p>
         <div class="rule-grid"><article v-for="rule in rules" :key="rule.coachId"><strong>{{ rule.coachName }} · 门店 #{{ rule.venueId }}</strong><p>提成 {{ rule.rate }}% <el-tag size="small" v-if="rule.defaultRule" type="info">默认规则</el-tag></p><el-button v-if="canManage" size="small" :disabled="busy" @click="editRule(rule)">调整比例</el-button></article></div>
         <div v-if="canManage" class="settlement-controls"><el-select v-model="coachId" placeholder="选择教练"><el-option v-for="rule in rules" :key="rule.coachId" :value="rule.coachId" :label="`${rule.coachName} · 门店 #${rule.venueId}`" /></el-select><el-date-picker v-model="month" type="month" value-format="YYYY-MM" placeholder="结算月份" :disabled-date="futureMonth" /><el-button type="primary" :disabled="!coachId||!month||busy" @click="generate">生成 / 更新月结草稿</el-button></div>
@@ -63,6 +63,11 @@ const role=computed(()=>auth.userInfo?.role)
 const isMember=computed(()=>role.value==='MEMBER')
 const isCoach=computed(()=>role.value==='COACH')
 const canManage=computed(()=>['SUPER_ADMIN','MANAGER'].includes(role.value||''))
+// 提成规则/月结接口要求 COACH_PERFORMANCE_READ 或 FINANCE_READ。
+// 会籍顾问 SALES 只有 MEMBERSHIP_READ，不能因为“不是会员”就自动请求这两个接口。
+const permissions=computed<string[]>(()=>auth.userInfo?.permissions||[])
+const canReadSettlements=computed(()=>permissions.value.includes('COACH_PERFORMANCE_READ')
+  ||permissions.value.includes('FINANCE_READ'))
 const lessons=ref<PrivateLesson[]>([]), rules=ref<CommissionRule[]>([]), settlements=ref<CoachSettlement[]>([])
 const myPackages=ref<Entitlement[]>([]), privateSchedules=ref<MemberSchedule[]>([])
 const readiness=ref<PrivateReadiness>({privateCourses:0,scheduledPrivateLessons:0,lessonsWithCoach:0,usablePackages:0})
@@ -88,10 +93,16 @@ const load=async()=>{
       myPackages.value=((pkgRes?.data??[]) as Entitlement[]).filter(e=>e.productType==='PRIVATE_PACKAGE'&&e.status==='ACTIVE'&&(e.availableUses??e.remainingUses??0)>0)
       privateSchedules.value=((schedRes?.data??[]) as MemberSchedule[]).filter(s=>s.courseType==='PRIVATE')
     }else{
-      const [ruleRes,setRes,readyRes]=await Promise.all([listCommissionRules(),listCoachSettlements(),getPrivateReadiness().catch(()=>null)])
-      rules.value=ruleRes.data as CommissionRule[]
-      settlements.value=setRes.data as CoachSettlement[]
+      const readyRes=await getPrivateReadiness().catch(()=>null)
       if(readyRes?.data)readiness.value=readyRes.data as PrivateReadiness
+      if(canReadSettlements.value){
+        const [ruleRes,setRes]=await Promise.all([listCommissionRules(),listCoachSettlements()])
+        rules.value=ruleRes.data as CommissionRule[]
+        settlements.value=setRes.data as CoachSettlement[]
+      }else{
+        // 无权读取时保持空数组，不发请求，也不把整个面板置为失败。
+        rules.value=[];settlements.value=[]
+      }
     }
   }catch{failed.value=true}finally{loading.value=false}
 }

@@ -13,4 +13,6 @@ public interface CampaignRepository extends JpaRepository<CampaignEntity, Long> 
     List<CampaignEntity> findAllByOrderByIdDesc();
 
     boolean existsByCouponTemplateId(Long couponTemplateId);
+
+    boolean existsByCouponTemplateIdAndIdNot(Long couponTemplateId, Long id);
 }

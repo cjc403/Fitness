@@ -6,6 +6,44 @@ import java.util.List;
 import java.util.Optional;
 
 public interface BookingRepository extends JpaRepository<BookingEntity, Long> {
+    /** Fetch to-one display data with the SQL page, rather than querying it per booking. */
+    @org.springframework.data.jpa.repository.EntityGraph(attributePaths = {"member", "schedule", "schedule.course", "schedule.room"})
+    @org.springframework.data.jpa.repository.Query(value = "select b from BookingEntity b join b.schedule s join b.member m join s.course c"
+            + " where (:venueId is null or s.venueId = :venueId)"
+            + " and (:coachId is null or s.coachId = :coachId)"
+            + " and (:status = '' or b.status = :status)"
+            + " and (:pattern = '' or lower(m.realName) like :pattern escape '!'"
+            + " or lower(m.memberNo) like :pattern escape '!' or lower(c.name) like :pattern escape '!'"
+            + " or lower(s.coachName) like :pattern escape '!')",
+            countQuery = "select count(b) from BookingEntity b join b.schedule s join b.member m join s.course c"
+            + " where (:venueId is null or s.venueId = :venueId)"
+            + " and (:coachId is null or s.coachId = :coachId)"
+            + " and (:status = '' or b.status = :status)"
+            + " and (:pattern = '' or lower(m.realName) like :pattern escape '!'"
+            + " or lower(m.memberNo) like :pattern escape '!' or lower(c.name) like :pattern escape '!'"
+            + " or lower(s.coachName) like :pattern escape '!')")
+    org.springframework.data.domain.Page<BookingEntity> workbench(
+            @org.springframework.data.repository.query.Param("venueId") Long venueId,
+            @org.springframework.data.repository.query.Param("coachId") Long coachId,
+            @org.springframework.data.repository.query.Param("status") String status,
+            @org.springframework.data.repository.query.Param("pattern") String pattern,
+            org.springframework.data.domain.Pageable pageable);
+
+    @org.springframework.data.jpa.repository.Query("select b.status, count(b) from BookingEntity b join b.schedule s"
+            + " where (:venueId is null or s.venueId = :venueId) and (:coachId is null or s.coachId = :coachId)"
+            + " group by b.status")
+    List<Object[]> countWorkbenchStatuses(@org.springframework.data.repository.query.Param("venueId") Long venueId,
+                                         @org.springframework.data.repository.query.Param("coachId") Long coachId);
+
+    /** An overdue preview needs only ended, unresolved bookings, not the complete history. */
+    @org.springframework.data.jpa.repository.EntityGraph(attributePaths = {"member", "schedule", "schedule.course", "schedule.room"})
+    @org.springframework.data.jpa.repository.Query("select b from BookingEntity b join b.schedule s"
+            + " where (:venueId is null or s.venueId = :venueId) and (:coachId is null or s.coachId = :coachId)"
+            + " and b.status in ('BOOKED', 'WAITLISTED') and s.scheduledEndTime < :now order by b.bookedAt desc, b.id desc")
+    List<BookingEntity> findOverdue(@org.springframework.data.repository.query.Param("venueId") Long venueId,
+                                  @org.springframework.data.repository.query.Param("coachId") Long coachId,
+                                  @org.springframework.data.repository.query.Param("now") java.time.LocalDateTime now);
+
     @org.springframework.data.jpa.repository.EntityGraph(attributePaths = "schedule")
     List<BookingEntity> findByMemberIdInOrderByBookedAtDesc(java.util.Collection<Long> memberIds);
 

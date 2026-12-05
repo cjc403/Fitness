@@ -8,6 +8,8 @@ import com.gym.fitness.module.campaign.entity.CampaignIssueEntity;
 import com.gym.fitness.module.campaign.repository.CampaignIssueRepository;
 import com.gym.fitness.module.campaign.repository.CampaignRepository;
 import com.gym.fitness.module.coupon.dto.CouponDtos.IssueRequest;
+import com.gym.fitness.module.coupon.entity.MemberCouponEntity;
+import com.gym.fitness.module.coupon.repository.MemberCouponRepository;
 import com.gym.fitness.module.coupon.service.CouponService;
 import com.gym.fitness.module.member.entity.MemberEntity;
 import com.gym.fitness.module.member.repository.MemberRepository;
@@ -20,6 +22,10 @@ import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.LocalDateTime;
 import java.util.*;
 
@@ -36,6 +42,7 @@ public class CampaignService {
     private final CampaignRepository campaigns;
     private final CampaignIssueRepository issues;
     private final MemberRepository memberRepository;
+    private final MemberCouponRepository memberCoupons;
     private final PersonaService personaService;
     private final CouponService couponService;
     private final ObjectMapper json;
@@ -61,10 +68,13 @@ public class CampaignService {
     }
 
     /** 人群预览：发券前必须调用，返回人数 + 前 20 人样例 + 命中说明。 */
-    @Transactional(readOnly = true)
+    @Transactional
     public AudiencePreview preview(Long venueId, AudienceRule rule) {
+        // 圈人前先按统一规则刷新过期画像，避免用旧阶段/旧标签选中错误人群。
+        personaService.refreshStale(venueId, MAX_AUDIENCE);
+        personaService.requireFreshAudience(venueId);
         var pageable = PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "compositeScore"));
-        Page<PersonaCard> page = personaService.search(venueId,
+        Page<PersonaCard> page = personaService.searchSnapshot(venueId,
                 rule == null ? null : rule.stage(),
                 rule == null ? null : rule.minScore(),
                 rule == null ? null : rule.minRisk(),
@@ -110,45 +120,59 @@ public class CampaignService {
 
     private CampaignView view(CampaignEntity c) {
         long issued = issues.countByCampaignId(c.getId());
+        long unattributed = issues.countByCampaignIdAndMemberCouponIdIsNull(c.getId());
         Review review = reviewOf(c);
         return new CampaignView(c.getId(), c.getName(), c.getType(), typeLabel(c.getType()),
                 c.getStatus(), statusLabel(c.getStatus()), c.getStartAt(), c.getEndAt(),
                 parseRule(c.getAudienceRule()), c.getCouponTemplateId(), c.getAudienceCount(),
-                issued, review.used(), review.revenueCents(), c.getCreatedAt());
+                c.getAudienceFingerprint(), issued, review.used(), unattributed, review.revenueCents(),
+                c.getVersion() == null ? 0L : c.getVersion(), c.getCreatedAt());
     }
 
     private record Review(long used, long revenueCents) {
     }
 
-    /** 复盘：只统计"用了本活动券"的订单，不做提成归因。 */
+    /**
+     * 复盘：只统计本活动实际绑定并核销的券。
+     *
+     * <p>净收 = 用券订单实付 - 该订单已登记支付的退款。按订单去重后各扣一次，
+     * 不把退款申请（PENDING/APPROVED）当已出账，也不重复扣减。</p>
+     */
     private Review reviewOf(CampaignEntity c) {
-        if (c.getCouponTemplateId() == null) return new Review(0, 0);
-        List<Long> memberIds = issues.memberIdsOf(c.getId());
-        if (memberIds.isEmpty()) return new Review(0, 0);
-        long used = issues.countUsed(c.getCouponTemplateId(), memberIds);
-        java.math.BigDecimal revenue = issues.revenueOf(c.getCouponTemplateId(), memberIds);
-        long cents = revenue == null ? 0
-                : revenue.setScale(2, java.math.RoundingMode.HALF_UP).movePointRight(2).longValue();
-        return new Review(used, cents);
+        long used = issues.countUsed(c.getId());
+        List<Object[]> rows = issues.usedOrderAmounts(c.getId());
+        if (rows.isEmpty()) return new Review(used, 0);
+        Map<Long, Long> paidByOrder = new LinkedHashMap<>();
+        for (Object[] row : rows) {
+            Long orderId = (Long) row[0];
+            BigDecimal paid = (BigDecimal) row[1];
+            if (orderId == null || paid == null) continue;
+            long cents = paid.setScale(2, RoundingMode.HALF_UP).movePointRight(2).longValue();
+            // 同一订单被多张券关联时也只统计一次，避免重复放大营收。
+            paidByOrder.putIfAbsent(orderId, cents);
+        }
+        if (paidByOrder.isEmpty()) return new Review(used, 0);
+
+        Map<Long, Long> refundedByOrder = new HashMap<>();
+        for (Object[] row : issues.completedRefundsByOrder(paidByOrder.keySet())) {
+            refundedByOrder.put((Long) row[0], ((Number) row[1]).longValue());
+        }
+        long net = 0L;
+        for (Map.Entry<Long, Long> entry : paidByOrder.entrySet()) {
+            net += entry.getValue() - refundedByOrder.getOrDefault(entry.getKey(), 0L);
+        }
+        return new Review(used, net);
     }
 
     @Transactional
     public CampaignView create(Long venueId, Long operatorId, CampaignRequest request) {
-        if (request.name() == null || request.name().isBlank()) {
-            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.PARAM_ERROR, "活动名称不能为空");
-        }
-        if (request.startAt() == null || request.endAt() == null || !request.endAt().isAfter(request.startAt())) {
-            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.PARAM_ERROR, "活动结束时间必须晚于开始时间");
-        }
+        validate(request);
         if (request.couponTemplateId() != null && campaigns.existsByCouponTemplateId(request.couponTemplateId())) {
             throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
                     "该优惠券已用于其它活动，请为活动单独创建券模板");
         }
-        AudiencePreview preview = preview(venueId, request.audience());
-        if (preview.matched() > MAX_AUDIENCE) {
-            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
-                    "本次人群 " + preview.matched() + " 人，超过单活动上限 " + MAX_AUDIENCE + " 人，请缩小范围");
-        }
+        Audience audience = resolveAudience(venueId, request.audience());
+
         CampaignEntity c = new CampaignEntity();
         c.setVenueId(venueId);
         c.setName(request.name().trim());
@@ -158,8 +182,44 @@ public class CampaignService {
         c.setStatus(CampaignEntity.STATUS_DRAFT);
         c.setAudienceRule(writeRule(request.audience()));
         c.setCouponTemplateId(request.couponTemplateId());
-        c.setAudienceCount((int) preview.matched());
+        c.setAudienceCount(audience.ids().size());
+        c.setAudienceSnapshot(audience.snapshotJson());
+        c.setAudienceFingerprint(audience.fingerprint());
         c.setCreatedBy(operatorId);
+        return view(campaigns.save(c));
+    }
+
+    /**
+     * 编辑草稿：只允许 DRAFT；带上 version 做乐观锁，避免两个页面互相覆盖。
+     * 已开始的活动不能借编辑绕过“名单确认”这一步。
+     */
+    @Transactional
+    public CampaignView update(Long id, Long venueId, CampaignRequest request) {
+        CampaignEntity c = require(id, venueId);
+        if (!CampaignEntity.STATUS_DRAFT.equals(c.getStatus())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "只有草稿状态的活动可以编辑；已开始的活动请先结束，再新建活动");
+        }
+        if (request.version() != null && !request.version().equals(c.getVersion())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "活动已被其他人修改，请刷新后重试");
+        }
+        validate(request);
+        if (request.couponTemplateId() != null
+                && campaigns.existsByCouponTemplateIdAndIdNot(request.couponTemplateId(), id)) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "该优惠券已用于其它活动，请为活动单独创建券模板");
+        }
+        Audience audience = resolveAudience(venueId, request.audience());
+        c.setName(request.name().trim());
+        c.setType(request.type() == null ? "CUSTOM" : request.type());
+        c.setStartAt(request.startAt());
+        c.setEndAt(request.endAt());
+        c.setAudienceRule(writeRule(request.audience()));
+        c.setCouponTemplateId(request.couponTemplateId());
+        c.setAudienceCount(audience.ids().size());
+        c.setAudienceSnapshot(audience.snapshotJson());
+        c.setAudienceFingerprint(audience.fingerprint());
         return view(campaigns.save(c));
     }
 
@@ -173,20 +233,34 @@ public class CampaignService {
         if (c.getCouponTemplateId() == null) {
             throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED, "请先为该活动绑定优惠券");
         }
-        AudiencePreview preview = preview(c.getVenueId(), parseRule(c.getAudienceRule()));
-        if (preview.matched() == 0) {
+        Audience audience = resolveAudience(c.getVenueId(), parseRule(c.getAudienceRule()));
+        if (audience.ids().isEmpty()) {
             throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED, "当前条件下没有匹配的会员");
         }
-        if (preview.matched() > MAX_AUDIENCE) {
-            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
-                    "当前人群 " + preview.matched() + " 人，超过上限 " + MAX_AUDIENCE + " 人");
-        }
-        c.setAudienceCount((int) preview.matched());
+        confirmAudience(c, audience);
         c.setStatus(CampaignEntity.STATUS_ACTIVE);
         return view(campaigns.save(c));
     }
 
-    /** 发放：只发给"当前人群里还没发过"的会员；唯一约束保证重复点击安全。 */
+    /**
+     * 重新确认人群：进行中活动在名单变化后，必须由人工重新确认一次才能发放。
+     */
+    @Transactional
+    public CampaignView reconfirm(Long id, Long venueId) {
+        CampaignEntity c = require(id, venueId);
+        if (!CampaignEntity.STATUS_ACTIVE.equals(c.getStatus())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "只有进行中的活动可以重新确认人群");
+        }
+        Audience audience = resolveAudience(c.getVenueId(), parseRule(c.getAudienceRule()));
+        if (audience.ids().isEmpty()) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED, "当前条件下没有匹配的会员");
+        }
+        confirmAudience(c, audience);
+        return view(campaigns.save(c));
+    }
+
+    /** 发放：名单必须与人工确认的快照完全一致；只发给本活动还没发过的会员。 */
     @Transactional
     public IssueResult issue(Long id, Long venueId) {
         CampaignEntity c = require(id, venueId);
@@ -206,43 +280,66 @@ public class CampaignService {
             throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
                     "活动已过结束时间，请先结束活动；避免继续向已失效的活动发券");
         }
-        // 预览只给前 20 条样例，发放必须自己取全量人群（上限 MAX_AUDIENCE）
-        AudienceRule rule = parseRule(c.getAudienceRule());
-        var page = personaService.search(c.getVenueId(), rule.stage(), rule.minScore(),
-                rule.minRisk(), rule.inactiveDays(), rule.tag(), PageRequest.of(0, MAX_AUDIENCE));
-        List<Long> all = page.getContent().stream().map(PersonaCard::memberId).toList();
+
+        Audience current = resolveAudience(c.getVenueId(), parseRule(c.getAudienceRule()));
+        if (current.ids().isEmpty()) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED, "当前条件下没有匹配的会员");
+        }
+        // 人数相同但换了人也不能静默发放：必须和人工确认的完整名单逐人比对。
+        if (c.getAudienceSnapshot() == null || !current.snapshotJson().equals(c.getAudienceSnapshot())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "人群自上次确认后已变化（确认时 " + c.getAudienceCount() + " 人，现在 "
+                            + current.ids().size() + " 人），请先点击「重新确认人群」再发放");
+        }
+
         List<Long> pending = new ArrayList<>();
-        for (Long memberId : all) {
+        for (Long memberId : current.ids()) {
             if (!issues.existsByCampaignIdAndMemberId(id, memberId)) pending.add(memberId);
         }
         if (pending.isEmpty()) {
-            return new IssueResult(0, all.size(), "该活动的人群都已发放过，未重复发券");
+            return new IssueResult(0, current.ids().size(), "该活动的人群都已发放过，未重复发券");
         }
         IssueRequest req = new IssueRequest();
         req.setMemberIds(pending);
         req.setQuantityPerMember(1);
-        int issued = couponService.issue(c.getCouponTemplateId(), req);
+        List<Long> couponIds = couponService.issueDetailed(c.getCouponTemplateId(), req);
+        if (couponIds.size() != pending.size()) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "发券结果与名单数量不一致，已回滚本次发放");
+        }
         List<CampaignIssueEntity> rows = new ArrayList<>();
-        for (Long memberId : pending) {
+        for (int i = 0; i < pending.size(); i++) {
             CampaignIssueEntity row = new CampaignIssueEntity();
             row.setCampaignId(id);
-            row.setMemberId(memberId);
+            row.setMemberId(pending.get(i));
+            row.setMemberCouponId(couponIds.get(i));
             rows.add(row);
         }
         issues.saveAll(rows);
-        String message = "已向 " + pending.size() + " 人发放 " + issued + " 张券";
-        // 人群是发放时重新算的：和「开始活动」时确认的人数不一致要说清楚，别让人以为发给了同一批
-        int confirmed = c.getAudienceCount() == null ? 0 : c.getAudienceCount();
-        if (confirmed > 0 && all.size() != confirmed) {
-            message += "（人群已变化：确认时 " + confirmed + " 人，现在 " + all.size() + " 人）";
-        }
-        return new IssueResult(issued, all.size() - pending.size(), message);
+        return new IssueResult(couponIds.size(), current.ids().size() - pending.size(),
+                "已向 " + pending.size() + " 人发放 " + couponIds.size() + " 张券");
     }
 
     @Transactional
     public CampaignView end(Long id, Long venueId) {
         CampaignEntity c = require(id, venueId);
+        if (!CampaignEntity.STATUS_ACTIVE.equals(c.getStatus())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "只有进行中的活动可以结束");
+        }
         c.setStatus(CampaignEntity.STATUS_ENDED);
+        return view(campaigns.save(c));
+    }
+
+    /** 取消草稿：操作失误或不想继续时保留记录，不物理删除。 */
+    @Transactional
+    public CampaignView cancel(Long id, Long venueId) {
+        CampaignEntity c = require(id, venueId);
+        if (!CampaignEntity.STATUS_DRAFT.equals(c.getStatus())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "只有草稿状态的活动可以取消；已开始的活动请走结束");
+        }
+        c.setStatus(CampaignEntity.STATUS_CANCELLED);
         return view(campaigns.save(c));
     }
 
@@ -256,25 +353,23 @@ public class CampaignService {
         Map<Long, MemberEntity> memberMap = new HashMap<>();
         memberRepository.findAllById(memberIds).forEach(m -> memberMap.put(m.getId(), m));
 
-        Map<Long, String> statusMap = new HashMap<>();
-        Map<Long, java.time.LocalDateTime> usedAt = new HashMap<>();
-        if (c.getCouponTemplateId() != null) {
-            for (Object[] row : issues.couponStates(c.getCouponTemplateId(), memberIds)) {
-                Long memberId = (Long) row[0];
-                statusMap.put(memberId, (String) row[1]);
-                usedAt.put(memberId, (java.time.LocalDateTime) row[2]);
-            }
+        List<Long> couponIds = rows.stream().map(CampaignIssueEntity::getMemberCouponId)
+                .filter(Objects::nonNull).toList();
+        Map<Long, MemberCouponEntity> couponMap = new HashMap<>();
+        if (!couponIds.isEmpty()) {
+            memberCoupons.findAllById(couponIds).forEach(coupon -> couponMap.put(coupon.getId(), coupon));
         }
 
         List<IssueRow> out = new ArrayList<>();
         for (CampaignIssueEntity row : rows) {
             MemberEntity m = memberMap.get(row.getMemberId());
-            String status = statusMap.get(row.getMemberId());
+            MemberCouponEntity coupon = row.getMemberCouponId() == null ? null : couponMap.get(row.getMemberCouponId());
+            String status = coupon == null ? "UNATTRIBUTED" : coupon.getStatus();
             out.add(new IssueRow(row.getMemberId(),
                     m == null ? null : m.getRealName(),
                     m == null ? null : m.getMemberNo(),
                     status, couponStatusLabel(status),
-                    row.getIssuedAt(), usedAt.get(row.getMemberId())));
+                    row.getIssuedAt(), coupon == null ? null : coupon.getUsedAt()));
         }
         return out;
     }
@@ -284,6 +379,7 @@ public class CampaignService {
             case "UNUSED" -> "未使用";
             case "USED" -> "已核销";
             case "EXPIRED" -> "已过期";
+            case "UNATTRIBUTED" -> "历史未归因";
             default -> "未知";
         };
     }
@@ -295,6 +391,67 @@ public class CampaignService {
             throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.FORBIDDEN, "不能操作其它门店的活动");
         }
         return c;
+    }
+
+    /** 请求校验：金额无关，只校验活动本身的必填与时间顺序。 */
+    private void validate(CampaignRequest request) {
+        if (request.name() == null || request.name().isBlank()) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.PARAM_ERROR, "活动名称不能为空");
+        }
+        if (request.startAt() == null || request.endAt() == null || !request.endAt().isAfter(request.startAt())) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.PARAM_ERROR, "活动结束时间必须晚于开始时间");
+        }
+        if (request.name().trim().length() > 40) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.PARAM_ERROR, "活动名称不能超过 40 个字");
+        }
+    }
+
+    private void confirmAudience(CampaignEntity c, Audience audience) {
+        c.setAudienceCount(audience.ids().size());
+        c.setAudienceSnapshot(audience.snapshotJson());
+        c.setAudienceFingerprint(audience.fingerprint());
+    }
+
+    /**
+     * 取完整人群并校验上限。
+     *
+     * <p>必须看查询总数，不能拿第一页长度当全部：人数 501 时第一页只有 500 条，
+     * 直接发就会静默漏掉一个人。这里用 501 条的分页去拿总数，超限在写入前拒绝。</p>
+     */
+    private Audience resolveAudience(Long venueId, AudienceRule rule) {
+        // 名单确认与发放都必须基于刷新后的同一份画像。
+        personaService.refreshStale(venueId, MAX_AUDIENCE);
+        personaService.requireFreshAudience(venueId);
+        Page<PersonaCard> page = personaService.searchSnapshot(venueId,
+                rule == null ? null : rule.stage(),
+                rule == null ? null : rule.minScore(),
+                rule == null ? null : rule.minRisk(),
+                rule == null ? null : rule.inactiveDays(),
+                rule == null ? null : rule.tag(),
+                PageRequest.of(0, MAX_AUDIENCE + 1, Sort.by(Sort.Direction.DESC, "compositeScore")));
+        long total = page.getTotalElements();
+        if (total > MAX_AUDIENCE) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "当前人群 " + total + " 人，超过单活动上限 " + MAX_AUDIENCE + " 人，请缩小范围");
+        }
+        List<Long> ids = page.getContent().stream().map(PersonaCard::memberId).sorted().toList();
+        String snapshot = ids.toString();
+        return new Audience(ids, snapshot, sha256(snapshot));
+    }
+
+    private record Audience(List<Long> ids, String snapshotJson, String fingerprint) {
+    }
+
+    private String sha256(String value) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder(hash.length * 2);
+            for (byte b : hash) out.append(String.format("%02x", b));
+            return out.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("无法计算人群指纹", e);
+        }
     }
 
     private String writeRule(AudienceRule rule) {

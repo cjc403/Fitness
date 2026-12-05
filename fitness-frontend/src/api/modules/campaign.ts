@@ -20,9 +20,12 @@ export interface CampaignView {
   audience: AudienceRule
   couponTemplateId: number | null
   audienceCount: number
+  audienceFingerprint: string | null
   issuedCount: number
   usedCount: number
+  unattributedIssued: number
   revenueCents: number
+  version: number
   createdAt: string
 }
 
@@ -51,6 +54,8 @@ export interface CampaignRequest {
   endAt: string
   audience: AudienceRule
   couponTemplateId: number | null
+  /** 编辑草稿时带上当前版本，做乐观锁；新建时不需要。 */
+  version?: number | null
 }
 
 export interface IssueResult {
@@ -85,6 +90,16 @@ export const getCampaign = (id: number) => unwrap<CampaignView>(request.get(`${b
 export const previewAudience = (rule: AudienceRule) =>
   unwrap<AudiencePreview>(request.post(`${base}/preview`, rule))
 export const createCampaign = (body: CampaignRequest) => unwrap<CampaignView>(request.post(base, body))
+
+/** 编辑草稿：只允许 DRAFT，带 version 做并发保护。 */
+export const updateCampaign = (id: number, body: CampaignRequest) =>
+  unwrap<CampaignView>(request.put(`${base}/${id}`, body))
+
+/** 取消草稿：保留记录，不物理删除。 */
+export const cancelCampaign = (id: number) => unwrap<CampaignView>(request.post(`${base}/${id}/cancel`))
+
+/** 名单变化后由人工重新确认，再允许发放。 */
+export const reconfirmCampaign = (id: number) => unwrap<CampaignView>(request.post(`${base}/${id}/reconfirm`))
 
 export const activateCampaign = (id: number) => unwrap<CampaignView>(request.post(`${base}/${id}/activate`))
 export const issueCampaign = (id: number) => unwrap<IssueResult>(request.post(`${base}/${id}/issue`))

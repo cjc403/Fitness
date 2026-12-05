@@ -55,10 +55,31 @@ public class CampaignController {
         return Result.success(service.create(venueId, SecurityUtil.getCurrentUserId(), request));
     }
 
+    /** 编辑草稿：已开始的活动不能编辑，避免绕过名单确认。 */
+    @PutMapping("/{id}")
+    @PreAuthorize("hasAuthority('COUPON_WRITE')")
+    public Result<CampaignView> update(@PathVariable Long id, @RequestBody CampaignRequest request) {
+        return Result.success(service.update(id, scopedVenue(), request));
+    }
+
+    /** 取消草稿：保留记录，不物理删除。 */
+    @PostMapping("/{id}/cancel")
+    @PreAuthorize("hasAuthority('COUPON_WRITE')")
+    public Result<CampaignView> cancel(@PathVariable Long id) {
+        return Result.success(service.cancel(id, scopedVenue()));
+    }
+
     @PostMapping("/{id}/activate")
     @PreAuthorize("hasAuthority('COUPON_WRITE')")
     public Result<CampaignView> activate(@PathVariable Long id) {
         return Result.success(service.activate(id, scopedVenue()));
+    }
+
+    /** 名单变化后由人工重新确认，再允许发放。 */
+    @PostMapping("/{id}/reconfirm")
+    @PreAuthorize("hasAuthority('COUPON_WRITE')")
+    public Result<CampaignView> reconfirm(@PathVariable Long id) {
+        return Result.success(service.reconfirm(id, scopedVenue()));
     }
 
     @PostMapping("/{id}/issue")

@@ -21,7 +21,8 @@ public final class CampaignDtos {
                                   LocalDateTime startAt,
                                   LocalDateTime endAt,
                                   AudienceRule audience,
-                                  Long couponTemplateId) {
+                                  Long couponTemplateId,
+                                  Long version) {
     }
 
     public record CampaignView(Long id,
@@ -35,9 +36,12 @@ public final class CampaignDtos {
                                AudienceRule audience,
                                Long couponTemplateId,
                                int audienceCount,
+                               String audienceFingerprint,
                                long issuedCount,
                                long usedCount,
+                               long unattributedIssued,
                                long revenueCents,
+                               long version,
                                LocalDateTime createdAt) {
     }
 

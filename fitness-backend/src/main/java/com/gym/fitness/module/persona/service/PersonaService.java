@@ -18,10 +18,16 @@ import com.gym.fitness.module.persona.repository.MemberPersonaRepository;
 import com.gym.fitness.module.persona.repository.MemberPersonaTagRepository;
 import com.gym.fitness.module.persona.repository.PersonaSourceRepository;
 import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -34,6 +40,17 @@ import java.util.*;
 @RequiredArgsConstructor
 public class PersonaService {
 
+    private static final Logger log = LoggerFactory.getLogger(PersonaService.class);
+
+    /**
+     * 评分规则版本。规则调整后必须递增，旧画像会被统一识别为过期并重算，
+     * 不能继续拿旧分数冒充最新。
+     */
+    public static final String ALGORITHM_VERSION = "2026-10-22-v2";
+
+    /** 统一新鲜度窗口：超过 24 小时或跨日即视为需要重算。 */
+    private static final int FRESH_HOURS = 24;
+
     private final MemberRepository memberRepository;
     private final PersonaSourceRepository source;
     private final MemberPersonaRepository personaRepository;
@@ -41,8 +58,8 @@ public class PersonaService {
     /** 退款/价值账/门禁：画像的金额与到店必须复用这些权威口径，不能自己另算一套。 */
     private final com.gym.fitness.module.finance.repository.RefundApplicationRepository refundRepository;
     private final com.gym.fitness.module.finance.repository.EntitlementValueAccountRepository valueAccountRepository;
-    private final com.gym.fitness.module.commercial.repository.AccessGrantRepository accessGrantRepository;
     private final ObjectMapper json;
+    private final PlatformTransactionManager txManager;
 
     /* ================= 计算 ================= */
 
@@ -92,10 +109,10 @@ public class PersonaService {
                 noShow++;
             }
         }
-        for (var g : accessGrantRepository.findByMemberIdAndUsedAtIsNotNullOrderByUsedAtDesc(memberId)) {
-            if (g.getUsedAt() == null) continue;
-            visitDays.add(g.getUsedAt().toLocalDate());
-            if (last == null || g.getUsedAt().isAfter(last)) last = g.getUsedAt();
+        // 门禁只有“真正入场”才算到店：离场扫码也会消费令牌，不能混进活跃度。
+        for (LocalDateTime entry : source.accessEntryTimes(memberId)) {
+            visitDays.add(entry.toLocalDate());
+            if (last == null || entry.isAfter(last)) last = entry;
         }
         int v30 = 0, v90 = 0;
         long visits60 = 0;
@@ -195,7 +212,13 @@ public class PersonaService {
         e.setNextExpiryDate(nearestExpiry);
         e.setPreferredPeriod(null);
         e.setPreferredCourseType(null);
-        e.setComputedAt(LocalDateTime.now());
+        LocalDateTime computedAt = LocalDateTime.now();
+        e.setComputedAt(computedAt);
+        e.setAlgorithmVersion(ALGORITHM_VERSION);
+        e.setStale(false);
+        e.setStaleReason(null);
+        e.setLastRefreshAttemptAt(computedAt);
+        e.setLastRefreshError(null);
         e.setMetricsJson(buildSnapshot(inputs, result));
 
         MemberPersonaEntity saved = personaRepository.save(e);
@@ -296,7 +319,13 @@ public class PersonaService {
      *
      * <p>{@code scopedVenueId} 非空时校验这个会员确实属于该门店——
      * 列表接口有门店筛选，但详情按编号读，不校验就等于可以拿编号越权看他店会员。</p>
+     *
+     * <p><b>事务边界必须标在本方法上</b>：控制器直接调用的是这个双参数入口，
+     * 内部再调 {@code recompute()} 属于自调用，不会经过 Spring 事务代理。
+     * 此前只在单参数重载上标 {@code @Transactional}，真实 HTTP 请求首次补算时会因
+     * 没有事务在删除旧标签/落库时抛 “No EntityManager with actual transaction”。</p>
      */
+    @Transactional
     public PersonaView detail(Long memberId, Long scopedVenueId) {
         MemberEntity m = memberRepository.findById(memberId)
                 .orElseThrow(() -> new BusinessException(com.gym.fitness.common.constant.ErrorCode.NOT_FOUND, "会员不存在"));
@@ -304,10 +333,21 @@ public class PersonaService {
             throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.FORBIDDEN, "不能查看其它门店会员的画像");
         }
         MemberPersonaEntity p = personaRepository.findByMemberId(memberId).orElse(null);
-        if (p == null) {
-            recompute(memberId);
-            p = personaRepository.findByMemberId(memberId)
-                    .orElseThrow(() -> new BusinessException(com.gym.fitness.common.constant.ErrorCode.NOT_FOUND, "画像不存在"));
+        if (p == null || freshness(p) != null) {
+            try {
+                // 独立事务重算：失败只回滚这次重算，不留下半成品，
+                // 也不会把外层“读取详情”事务一起标记成 rollback-only。
+                p = refreshIsolated(memberId);
+            } catch (RuntimeException ex) {
+                if (p == null) throw ex;
+                // 没有成功的新结果时，明确标记旧快照已过期并记录失败原因，
+                // 不把旧分数伪装成最新。
+                p.setStale(true);
+                p.setStaleReason("重算失败，当前展示的是旧快照");
+                p.setLastRefreshAttemptAt(LocalDateTime.now());
+                p.setLastRefreshError(truncate(ex.getMessage(), 500));
+                personaRepository.save(p);
+            }
         }
         List<MemberPersonaTagEntity> tagRows = tagRepository.findByMemberId(memberId);
         List<TagView> tags = tagRows.stream().map(t -> new TagView(t.getTagCode(), t.getTagType(), label(t.getTagCode()))).toList();
@@ -338,13 +378,114 @@ public class PersonaService {
                 p.getDaysSinceLastVisit(), p.getAttendanceRate(), p.getCancelRate(), p.getNoShowRate(),
                 p.getTenureDays(), p.getActiveEntitlements(), p.getRemainingValueCents(),
                 p.getNextExpiryDate(), p.getPreferredCourseType(),
-                tags, reasons, suggestions, p.getComputedAt());
+                tags, reasons, suggestions, p.getComputedAt(),
+                p.getAlgorithmVersion(), freshness(p) == null, freshness(p),
+                p.getLastRefreshAttemptAt(), p.getLastRefreshError());
+    }
+
+    /**
+     * 统一新鲜度判定：详情、列表、圈人、助手和活动共用。
+     * 返回 null 表示新鲜，否则返回给用户看的原因。
+     */
+    public static String freshness(MemberPersonaEntity p) {
+        if (p == null) return "尚未生成";
+        if (!Boolean.FALSE.equals(p.getStale())) {
+            return p.getStaleReason() == null ? "业务数据已变化，等待重算" : p.getStaleReason();
+        }
+        if (!ALGORITHM_VERSION.equals(p.getAlgorithmVersion())) return "评分算法已升级，等待重算";
+        LocalDateTime computedAt = p.getComputedAt();
+        if (computedAt == null) return "缺少计算时间";
+        if (computedAt.isBefore(LocalDateTime.now().minusHours(FRESH_HOURS))) return "超过 24 小时未更新";
+        if (computedAt.toLocalDate().isBefore(LocalDate.now())) return "跨日后到期/活跃度需重算";
+        return null;
+    }
+
+    /** 业务写操作提交后把画像标脏，下一次读取按统一规则重算。 */
+    @Transactional
+    public void markStale(Long memberId, String reason) {
+        if (memberId == null) return;
+        personaRepository.findByMemberId(memberId).ifPresent(p -> {
+            p.setStale(true);
+            p.setStaleReason(truncate(reason, 200));
+            personaRepository.save(p);
+        });
+    }
+
+    /**
+     * 按门店限量刷新过期画像，供活动圈人和批量入口使用。
+     * 返回本次成功重算的数量；失败独立保存原因，不连累其它会员。
+     */
+    public int refreshStale(Long venueId, int limit) {
+        LocalDateTime now = LocalDateTime.now();
+        List<MemberPersonaEntity> stale = personaRepository.findStale(
+                venueId, ALGORITHM_VERSION, now.minusHours(FRESH_HOURS),
+                LocalDate.now().atStartOfDay(), PageRequest.of(0, Math.max(1, limit)));
+        int done = 0;
+        for (MemberPersonaEntity p : stale) {
+            try {
+                refreshIsolated(p.getMemberId());
+                done++;
+            } catch (RuntimeException ex) {
+                recordRefreshFailure(p.getMemberId(), ex);
+                log.warn("[persona] 刷新会员 {} 画像失败：{}", p.getMemberId(), ex.getMessage());
+            }
+        }
+        return done;
+    }
+
+    private void recordRefreshFailure(Long memberId, RuntimeException error) {
+        TransactionTemplate tt = new TransactionTemplate(txManager);
+        tt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tt.executeWithoutResult(status -> personaRepository.findByMemberId(memberId).ifPresent(p -> {
+            p.setStale(true);
+            p.setStaleReason("画像刷新失败，等待重试");
+            p.setLastRefreshAttemptAt(LocalDateTime.now());
+            p.setLastRefreshError(truncate(error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage(), 500));
+            personaRepository.save(p);
+        }));
+    }
+
+    /** Check the entire scope: an old stage/tag may exclude a member from the matching page. */
+    public void requireFreshAudience(Long venueId) {
+        TransactionTemplate tt = new TransactionTemplate(txManager);
+        tt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tt.setReadOnly(true);
+        Long stale = tt.execute(status -> personaRepository.countStale(venueId, ALGORITHM_VERSION,
+                LocalDateTime.now().minusHours(FRESH_HOURS), LocalDate.now().atStartOfDay()));
+        if (stale != null && stale > 0) {
+            throw new BusinessException(com.gym.fitness.common.constant.ErrorCode.OPERATION_NOT_ALLOWED,
+                    "还有 " + stale + " 份画像未刷新或刷新失败，请先刷新/重建画像，再预览或确认活动人群");
+        }
+    }
+
+    private MemberPersonaEntity refreshIsolated(Long memberId) {
+        TransactionTemplate tt = new TransactionTemplate(txManager);
+        tt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return tt.execute(status -> recompute(memberId));
+    }
+
+    private String truncate(String value, int max) {
+        if (value == null) return null;
+        return value.length() <= max ? value : value.substring(0, max);
     }
 
     private List<String> texts(com.fasterxml.jackson.databind.JsonNode arr) {
         List<String> out = new ArrayList<>();
         if (arr != null && arr.isArray()) arr.forEach(n -> out.add(n.asText()));
         return out;
+    }
+
+    /**
+     * 活动使用已提交的画像快照：重算在 REQUIRES_NEW 中提交，调用方事务可能仍持有旧实体。
+     * 在一个独立只读事务内完成分页和批量会员/标签映射，只返回 DTO；不清空调用方上下文，
+     * 保留其中待提交的活动或其他业务改动及其回滚语义。
+     */
+    public Page<PersonaCard> searchSnapshot(Long venueId, String stage, Integer minScore, Integer minRisk,
+                                           Integer inactiveDays, String tagCode, Pageable pageable) {
+        TransactionTemplate tt = new TransactionTemplate(txManager);
+        tt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tt.setReadOnly(true);
+        return tt.execute(status -> search(venueId, stage, minScore, minRisk, inactiveDays, tagCode, pageable));
     }
 
     @Transactional(readOnly = true)
@@ -369,7 +510,9 @@ public class PersonaService {
                     m == null ? null : m.getGender(),
                     p.getStage(), stageLabel(p.getStage()), p.getCompositeScore(), p.getChurnRisk(),
                     p.getDaysSinceLastVisit(), p.getNetPaidCents(),
-                    tagMap.getOrDefault(p.getMemberId(), List.of()));
+                    tagMap.getOrDefault(p.getMemberId(), List.of()),
+                    freshness(p) == null, p.getComputedAt(), freshness(p),
+                    p.getLastRefreshAttemptAt(), p.getLastRefreshError());
         });
     }
 
@@ -394,7 +537,10 @@ public class PersonaService {
         long silent = personaRepository.countSilent(venueId, 85, 30);
         Double avgRaw = personaRepository.averageComposite(venueId);
         long avg = avgRaw == null ? 0 : Math.round(avgRaw);
-        return new Overview(total, stages, topTags, atRisk, silent, avg);
+        LocalDateTime now = LocalDateTime.now();
+        long staleCount = personaRepository.countStale(venueId, ALGORITHM_VERSION,
+                now.minusHours(FRESH_HOURS), LocalDate.now().atStartOfDay());
+        return new Overview(total, stages, topTags, atRisk, silent, avg, staleCount);
     }
 
     public static String stageLabel(String stage) {

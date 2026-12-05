@@ -38,6 +38,7 @@ public class BodyMeasurementService {
     private final MemberRepository members;
     private final SysUserRepository users;
     private final com.gym.fitness.module.booking.repository.BookingRepository bookingRepository;
+    private final com.gym.fitness.module.persona.service.PersonaService personaService;
 
     // ---------------------------------------------------------------- 会员自助
 
@@ -91,6 +92,7 @@ public class BodyMeasurementService {
             throw new BusinessException(ErrorCode.PARAM_ERROR, "该记录不属于这个会员");
         }
         measurements.delete(entity);
+        personaService.markStale(member.getId(), "体测档案删除");
     }
 
     // ---------------------------------------------------------------- 内部
@@ -117,7 +119,9 @@ public class BodyMeasurementService {
         entity.setNote(request.getNote() == null || request.getNote().isBlank() ? null : request.getNote().trim());
         entity.setRecordedBy(SecurityUtil.getCurrentUserId());
         if (existing) entity.setUpdatedAt(LocalDateTime.now());
-        return toView(measurements.save(entity));
+        MeasurementView view = toView(measurements.save(entity));
+        personaService.markStale(member.getId(), "体测档案更新");
+        return view;
     }
 
     private void validate(MeasurementRequest request) {

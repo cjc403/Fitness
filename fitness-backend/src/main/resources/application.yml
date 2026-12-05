@@ -89,6 +89,9 @@ logging:
 
 # 运营自动化（定时任务）：整块可用 fitness.operations.enabled 关闭
 fitness:
+  demo:
+    # 只有显式设为 true 才修整演示门店的历史数据；默认不写日常库。
+    repair: ${FITCHAIN_DEMO_REPAIR:false}
   operations:
     enabled: true
     # 过期未核销预约：默认只写日志提醒（首页也有提示）；设为 true 才会自动记爽约

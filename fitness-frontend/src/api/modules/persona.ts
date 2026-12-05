@@ -42,6 +42,11 @@ export interface PersonaView {
   reasons: PersonaReason[]
   suggestions: string[]
   computedAt: string
+  algorithmVersion: string
+  fresh: boolean
+  staleReason: string | null
+  lastRefreshAttemptAt: string | null
+  lastRefreshError: string | null
 }
 
 export interface PersonaCard {
@@ -56,6 +61,8 @@ export interface PersonaCard {
   daysSinceLastVisit: number | null
   netPaidCents: number
   tags: PersonaTag[]
+  fresh: boolean
+  computedAt: string
 }
 
 export interface PersonaPage {
@@ -84,6 +91,7 @@ export interface PersonaOverview {
   atRisk: number
   highValueSilent: number
   averageScore: number
+  staleCount: number
 }
 
 export interface PersonaQuery {

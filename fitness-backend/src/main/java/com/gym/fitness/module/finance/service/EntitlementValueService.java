@@ -97,6 +97,7 @@ public class EntitlementValueService {
     public BigDecimal consume(MemberEntitlementEntity e,String key,BigDecimal legacyPrice){
         assertMutable(e);var a=account(e);var prior=events.findByBusinessKey(key);if(prior.isPresent())return Money.yuan(-prior.get().getDeltaCents());
         if(!"VERIFIED".equals(a.getVerificationStatus())){a.setVersion(a.getVersion()+1);accounts.save(a);event(a,"UNVERIFIED_CONSUME",key,0,-1,Map.of());return legacyPrice;}
+        var problems=ledgerProblems(e,a);if(!problems.isEmpty())throw fail(String.join("；",problems));
         long cents=Money.consume(a.getBalanceCents(),e.getRemainingUses());var shares=FundingAllocator.allocate(cents,balances(e));
         adjust(e,shares,-1);a.setBalanceCents(a.getBalanceCents()-cents);a.setVersion(a.getVersion()+1);accounts.save(a);event(a,"CONSUME",key,-cents,-1,shares);return Money.yuan(cents);
     }
@@ -154,15 +155,44 @@ public class EntitlementValueService {
         var reasons=new ArrayList<String>();if(!"VERIFIED".equals(a.getVerificationStatus()))reasons.add("历史权益待核对，未使用价值未知");
         if(a.getActiveRefundId()!=null)reasons.add("权益退款办理中");if("REFUNDED".equals(e.getStatus()))reasons.add("权益已退款终止");
         if(e.getTransferredFromMemberId()!=null&&(a.getTransferEvidence()==null||a.getTransferEvidence().isBlank()))reasons.add("转让权益须总部核验持有人、原收款凭证及退款受领依据");
-        if("VERIFIED".equals(a.getVerificationStatus())&&a.getBalanceCents()<=0)reasons.add("没有可退款的未使用价值");return reasons;
+        if("VERIFIED".equals(a.getVerificationStatus())&&a.getBalanceCents()<=0)reasons.add("没有可退款的未使用价值");
+        reasons.addAll(ledgerProblems(e,a));return reasons;
+    }
+
+    /** A VERIFIED label cannot substitute for actual source money and remaining service facts. */
+    private List<String> ledgerProblems(MemberEntitlementEntity e,EntitlementValueAccountEntity a){
+        if(!"VERIFIED".equals(a.getVerificationStatus()))return List.of();
+        var rows=funding.findByEntitlementIdOrderByOrderIdAsc(e.getId());
+        long sum=0;
+        for(var f:rows){
+            if(!f.isVerified()||!Objects.equals(f.getVenueId(),e.getVenueId())||f.getRemainingCents()<0||f.getRemainingCents()>f.getReceivedCents())
+                return List.of("资金来源状态或归属不一致，请联系管理人员核查");
+            sum=Math.addExact(sum,f.getRemainingCents());
+        }
+        if(sum!=a.getBalanceCents())return List.of("价值余额与资金来源不一致，请联系管理人员核查");
+        if(e.getRemainingUses()==null&&a.getBalanceCents()>0){
+            var byId=new HashMap<Long,EntitlementFundingEntity>();rows.forEach(f->byId.put(f.getId(),f));
+            long serviceValue=0;
+            for(var p:periods.findByEntitlementIdOrderByIdAsc(e.getId())){
+                var f=byId.get(p.getFundingId());
+                if(f==null||p.getTotalDays()<1||p.getConsumedDays()<0||p.getConsumedDays()>p.getTotalDays())
+                    return List.of("期限卡服务段缺失或不一致，请联系管理人员核查");
+                long consumed=(p.getTotalCents()/p.getTotalDays())*p.getConsumedDays();
+                if(p.getConsumedDays()==p.getTotalDays())consumed+=p.getTotalCents()%p.getTotalDays();
+                serviceValue=Math.addExact(serviceValue,p.getTotalCents()-consumed);
+            }
+            if(serviceValue!=a.getBalanceCents())return List.of("期限卡剩余服务价值与余额不一致，请联系管理人员核查");
+        }
+        return List.of();
     }
     public Quote quote(Long id){var e=lock(id);refreshTime(e);return quoteLocked(e,List.of());}
     public Quote quoteLocked(MemberEntitlementEntity e,List<String> additional){
-        var a=account(e);var blocks=valueBlocks(e,a);blocks.addAll(additional);boolean verified="VERIFIED".equals(a.getVerificationStatus());
+        var a=account(e);var blocks=valueBlocks(e,a);blocks.addAll(additional);
+        boolean consistent=ledgerProblems(e,a).isEmpty(),verified="VERIFIED".equals(a.getVerificationStatus())&&consistent;
         var sources=lockedFunding(e).stream().map(f->new Funding(f.getOrderId(),orders.findById(f.getOrderId()).orElseThrow().getOrderNo(),Money.yuan(f.getRemainingCents()))).toList();
         Integer days=e.getRemainingUses()==null&&verified?periods.findByEntitlementIdOrderByIdAsc(e.getId()).stream().mapToInt(p->p.getTotalDays()-p.getConsumedDays()).sum():null;
         if(days!=null&&"REFUNDED".equals(e.getStatus()))days=0;
-        return new Quote(e.getId(),a.getVerificationStatus(),a.getProductType(),verified?Money.yuan(a.getBalanceCents()):null,e.getRemainingUses(),days,a.getVersion(),blocks,a.getActiveRefundId(),sources);
+        return new Quote(e.getId(),consistent?a.getVerificationStatus():"INCONSISTENT",a.getProductType(),verified?Money.yuan(a.getBalanceCents()):null,e.getRemainingUses(),days,a.getVersion(),blocks,a.getActiveRefundId(),sources);
     }
     public Quote reconcile(Long id,ReconcileRequest request){
         var e=lock(id);assertMutable(e);var a=account(e);if("VERIFIED".equals(a.getVerificationStatus()))throw fail("该权益已核对，不能再次改写基准");

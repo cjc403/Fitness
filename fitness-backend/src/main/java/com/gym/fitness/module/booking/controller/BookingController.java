@@ -3,6 +3,7 @@ package com.gym.fitness.module.booking.controller;
 import com.gym.fitness.common.response.Result;
 import com.gym.fitness.module.booking.dto.BookingRequest;
 import com.gym.fitness.module.booking.dto.BookingResponse;
+import com.gym.fitness.module.booking.dto.BookingWorkbench;
 import com.gym.fitness.module.booking.service.BookingService;
 import com.gym.fitness.module.booking.service.BookingOverdueService;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -25,6 +26,13 @@ public class BookingController {
     @GetMapping
     @PreAuthorize("hasAuthority('BOOKING_READ')")
     public Result<List<BookingResponse>> list() { return Result.success(service.list().stream().map(BookingResponse::from).toList()); }
+    @GetMapping("/workbench")
+    @PreAuthorize("hasAuthority('BOOKING_READ')")
+    public Result<BookingWorkbench> workbench(@RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String status, @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "20") int size) {
+        return Result.success(service.workbench(keyword, status, page, size));
+    }
     @PostMapping
     @PreAuthorize("hasAuthority('BOOKING_WRITE')")
     public Result<BookingResponse> create(@Valid @RequestBody BookingRequest request) { return Result.success(BookingResponse.from(service.create(request))); }

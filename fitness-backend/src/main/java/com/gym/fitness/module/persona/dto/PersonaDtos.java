@@ -44,7 +44,12 @@ public final class PersonaDtos {
                               List<TagView> tags,
                               List<ReasonGroup> reasons,
                               List<String> suggestions,
-                              LocalDateTime computedAt) {
+                              LocalDateTime computedAt,
+                              String algorithmVersion,
+                              boolean fresh,
+                              String staleReason,
+                              LocalDateTime lastRefreshAttemptAt,
+                              String lastRefreshError) {
     }
 
     /** 列表与人群筛选用的精简卡片。 */
@@ -58,7 +63,12 @@ public final class PersonaDtos {
                               int churnRisk,
                               Integer daysSinceLastVisit,
                               long netPaidCents,
-                              List<TagView> tags) {
+                              List<TagView> tags,
+                              boolean fresh,
+                              LocalDateTime computedAt,
+                              String staleReason,
+                              LocalDateTime lastRefreshAttemptAt,
+                              String lastRefreshError) {
     }
 
     public record StageBucket(String stage, String label, long count) {
@@ -72,7 +82,8 @@ public final class PersonaDtos {
                            List<TagBucket> topTags,
                            long atRisk,
                            long highValueSilent,
-                           long averageScore) {
+                           long averageScore,
+                           long staleCount) {
     }
 
     public record RebuildResult(int processed, int skipped) {

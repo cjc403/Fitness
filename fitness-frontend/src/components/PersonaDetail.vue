@@ -80,6 +80,15 @@ watch(() => props.memberId, load, { immediate: true })
         </div>
       </div>
 
+      <el-alert v-if="!detail.fresh" type="warning" :closable="false" class="fresh-alert"
+                :title="`当前展示的是旧画像：${detail.staleReason || '需要重算'}`">
+        <template #default>
+          <p class="hint">计算时间 {{ detail.computedAt?.replace('T', ' ').slice(0, 16) || '未知' }}，
+            算法版本 {{ detail.algorithmVersion }}。下一次打开或点击「重建画像」会重新计算。</p>
+          <p v-if="detail.lastRefreshError" class="hint">上次重算失败：{{ detail.lastRefreshError }}</p>
+        </template>
+      </el-alert>
+
       <PersonaRadar :value="detail.valueScore" :active="detail.activeScore" :sticky="detail.stickyScore"
                     :fulfillment="detail.fulfillmentScore" :risk="detail.churnRisk" />
 
@@ -95,6 +104,9 @@ watch(() => props.memberId, load, { immediate: true })
         <div><span>出勤率</span><strong>{{ detail.attendanceRate == null ? '—' : detail.attendanceRate + '%' }}</strong></div>
         <div><span>流失风险</span><strong>{{ detail.churnRisk }} 分</strong></div>
         <div><span>权益到期</span><strong>{{ detail.nextExpiryDate || '—' }}</strong></div>
+        <div><span>计算时间</span><strong>{{ detail.computedAt?.replace('T', ' ').slice(0, 16) || '—' }}</strong></div>
+        <div><span>算法版本</span><strong>{{ detail.algorithmVersion }}</strong></div>
+        <div><span>数据状态</span><strong>{{ detail.fresh ? '最新' : '已过期' }}</strong></div>
       </div>
 
       <h3 class="section-title">分数是怎么来的</h3>
@@ -141,4 +153,6 @@ watch(() => props.memberId, load, { immediate: true })
 .reason ul { margin: 6px 0 0 50px; padding: 0; color: var(--wb-ink-2); font-size: 12px; line-height: 1.7; }
 .suggestions { margin: 0; padding-left: 18px; color: var(--wb-ink-2); font-size: 13px; line-height: 1.8; }
 .hint { margin: -6px 0 12px; color: var(--wb-ink-3); font-size: 12px; }
+.fresh-alert { margin: 10px 0 4px; }
+.fresh-alert .hint { margin: 4px 0 0; }
 </style>

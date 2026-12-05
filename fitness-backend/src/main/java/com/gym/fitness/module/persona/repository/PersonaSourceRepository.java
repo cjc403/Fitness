@@ -51,4 +51,17 @@ public class PersonaSourceRepository {
                 .setParameter("m", memberId).getResultList();
         return list.isEmpty() ? null : list.get(0);
     }
+
+    /**
+     * 真正入场的门禁记录。
+     *
+     * <p>只认 {@code direction='IN' AND result='APPROVED'}：离场扫码也会消费令牌，
+     * 但不算到店；历史记录里没有方向信息时宁可不计入，也不默认成入场。</p>
+     */
+    public List<LocalDateTime> accessEntryTimes(Long memberId) {
+        return em.createQuery("select a.scannedAt from AccessRecordEntity a"
+                        + " where a.memberId = :m and a.direction = 'IN' and a.result = 'APPROVED'"
+                        + " order by a.scannedAt desc", LocalDateTime.class)
+                .setParameter("m", memberId).getResultList();
+    }
 }

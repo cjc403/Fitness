@@ -46,6 +46,7 @@ public class CommercialService {
     private final CrossVenueService crossVenue;
     private final com.gym.fitness.module.coupon.service.CouponService couponService;
     private final com.gym.fitness.module.notice.service.NotificationService notifications;
+    private final com.gym.fitness.module.persona.service.PersonaService personaService;
 
     /** 门禁二维码有效期：够走到前台，不够被截图后复用。 */
     static final long ACCESS_GRANT_TTL_SECONDS = 60;
@@ -291,6 +292,7 @@ public class CommercialService {
         item.setFrozenAt(com.gym.fitness.module.finance.service.EntitlementValueService.now());
         entitlements.save(item);
         recordOperation(item, "FREEZE", before, item.getStatus(), null, safeNote(request, "会员申请冻结"));
+        personaService.markStale(item.getMemberId(), "权益冻结");
         return enrichEntitlements(List.of(item)).get(0);
     }
 
@@ -307,6 +309,7 @@ public class CommercialService {
         entitlements.save(item);
         recordOperation(item, "UNFREEZE", before, item.getStatus(), null,
                 safeNote(request, "解冻并顺延 " + days + " 天"));
+        personaService.markStale(item.getMemberId(), "权益解冻");
         return enrichEntitlements(List.of(item)).get(0);
     }
 
@@ -384,6 +387,8 @@ public class CommercialService {
         values.transferred(item);
         recordOperation(item, "TRANSFER", item.getStatus(), item.getStatus(), null,
                 request.getNote() == null ? "权益转让，原会员ID：" + oldMember : request.getNote());
+        personaService.markStale(oldMember, "权益转出");
+        personaService.markStale(target.getId(), "权益转入");
         return enrichEntitlements(List.of(item)).get(0);
     }
 
@@ -526,6 +531,7 @@ public class CommercialService {
         record.setResult("APPROVED");
         record.setReason("入场成功");
         consumeGrant(grant, scanVenue);
+        personaService.markStale(member.getId(), "门禁入场");
         if (available.getRemainingUses() != null && !"PRIVATE_PACKAGE".equals(values.productType(available))) {
             accessRecords.saveAndFlush(record);
             values.consume(available, "ACCESS:" + record.getId(), BigDecimal.ZERO);
@@ -667,6 +673,7 @@ public class CommercialService {
         payment.setStatus("SUCCESS");
         payment.setOperatorId(SecurityUtil.getCurrentUserId());
         payments.save(payment);
+        personaService.markStale(order.getMemberId(), "收款登记");
     }
 
     private BusinessDocumentEntity createDocument(SalesOrderEntity order, MemberEntity member, String type,

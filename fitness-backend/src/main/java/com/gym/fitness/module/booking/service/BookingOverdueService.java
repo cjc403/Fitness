@@ -35,7 +35,7 @@ public class BookingOverdueService {
 
     /** 已结束但仍未核销的预约（按当前登录人的门店范围，供界面预览）。 */
     public List<OverdueItem> overdue() {
-        return mapItems(bookingService.list());
+        return mapItems(bookingService.overdueList());
     }
 
     /**
@@ -43,7 +43,7 @@ public class BookingOverdueService {
      * 走 {@link #overdue()} 会因为拿不到当前门店而抛"未授权"。
      */
     public List<OverdueItem> overdueAll() {
-        return mapItems(bookingRepository.findAllByOrderByBookedAtDesc());
+        return mapItems(bookingRepository.findOverdue(null, null, LocalDateTime.now()));
     }
 
     private List<OverdueItem> mapItems(List<BookingEntity> source) {

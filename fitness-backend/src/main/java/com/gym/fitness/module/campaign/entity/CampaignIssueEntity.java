@@ -31,6 +31,23 @@ public class CampaignIssueEntity {
     @Column(name = "member_id", nullable = false)
     private Long memberId;
 
+    /**
+     * 本次实际发给该会员的券 ID。
+     *
+     * <p>历史数据可能为 NULL：当时只按“模板 + 会员”反查，无法排除普通渠道发的同模板券。
+     * NULL 表示“历史未归因”，复盘不计入，也不猜测补齐。</p>
+     */
+    @Column(name = "member_coupon_id")
+    private Long memberCouponId;
+
+    /**
+     * V29 实施前已有的关联候选，仅供审计。V28 唯一券回填与当时真实发券没有
+     * 持久化来源证明可区分，因此全部旧关联保守移存，不参与精确归因或补齐。
+     * 新发放只写 memberCouponId；该字段由一次性迁移维护。
+     */
+    @Column(name = "legacy_member_coupon_id", insertable = false, updatable = false)
+    private Long legacyMemberCouponId;
+
     @CreationTimestamp
     @Column(name = "issued_at", nullable = false, updatable = false)
     private LocalDateTime issuedAt;

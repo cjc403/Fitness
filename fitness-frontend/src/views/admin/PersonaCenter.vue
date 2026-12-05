@@ -181,6 +181,10 @@ onMounted(async () => {
       </article>
     </div>
 
+    <el-alert v-if="overview?.staleCount" type="warning" :closable="false" show-icon
+              title="有部分画像已过期"
+              :description="`当前 ${overview.staleCount} 位会员的画像因业务变化、跨日或算法升级需要重算；列表会明确标注，圈人与活动会先按统一规则刷新。`" />
+
     <el-card shadow="never" class="stage-card">
       <template #header>
         <div class="card-head"><h3>生命周期分布</h3><span>共 {{ stageTotal }} 人</span></div>
@@ -242,6 +246,14 @@ onMounted(async () => {
         <el-table-column label="累计实付" width="120">
           <template #default="{ row }">{{ money(row.netPaidCents) }}</template>
         </el-table-column>
+        <el-table-column label="数据时间" width="140">
+          <template #default="{ row }">
+            <el-tag :type="row.fresh ? 'success' : 'warning'" size="small" effect="plain">
+              {{ row.fresh ? '最新' : '待重算' }}
+            </el-tag>
+            <small class="computed-at">{{ row.computedAt?.replace('T', ' ').slice(0, 16) }}</small>
+          </template>
+        </el-table-column>
         <el-table-column label="标签" min-width="200">
           <template #default="{ row }">
             <el-tag v-for="t in row.tags" :key="t.code" size="small" effect="light" class="tag">{{ t.label }}</el-tag>
@@ -274,6 +286,7 @@ onMounted(async () => {
 .metric-grid article strong { display: block; margin: 6px 0 4px; color: #172033; font-size: 28px; }
 .metric-grid article small { color: #9aa3b2; font-size: 12px; }
 .metric-grid article.risk strong { color: #d9534f; }
+.computed-at { display: block; margin-top: 2px; color: #9aa3b2; font-size: 11px; }
 .metric-grid article.attention strong { color: #e0932f; }
 .card-head { display: flex; align-items: center; justify-content: space-between; }
 .card-head h3 { color: #202a3d; font-size: 15px; }

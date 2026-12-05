@@ -4,6 +4,8 @@ import com.gym.fitness.common.constant.ErrorCode;
 import com.gym.fitness.common.exception.BusinessException;
 import com.gym.fitness.common.util.SecurityUtil;
 import com.gym.fitness.module.booking.dto.BookingRequest;
+import com.gym.fitness.module.booking.dto.BookingResponse;
+import com.gym.fitness.module.booking.dto.BookingWorkbench;
 import com.gym.fitness.module.booking.entity.BookingEntity;
 import com.gym.fitness.module.booking.repository.BookingRepository;
 import com.gym.fitness.module.course.entity.CourseScheduleEntity;
@@ -28,6 +30,7 @@ public class BookingService {
     private final com.gym.fitness.module.finance.service.EntitlementValueService values;
     private final com.gym.fitness.module.notice.service.NotificationService notifications;
     private final com.gym.fitness.module.commercial.service.CrossVenueService crossVenue;
+    private final com.gym.fitness.module.persona.service.PersonaService personaService;
 
     @Transactional(readOnly = true)
     private String courseName(CourseScheduleEntity schedule) {
@@ -44,6 +47,41 @@ public class BookingService {
         return SecurityUtil.isSuperAdmin()
                 ? bookingRepository.findAllByOrderByBookedAtDesc()
                 : bookingRepository.findBySchedule_VenueIdOrderByBookedAtDesc(requireCurrentVenueId());
+    }
+
+    @Transactional(readOnly = true)
+    public BookingWorkbench workbench(String keyword, String status, int page, int size) {
+        Long venueId = SecurityUtil.isSuperAdmin() ? null : requireCurrentVenueId();
+        Long coachId = SecurityUtil.hasRole("COACH") ? SecurityUtil.getCurrentUserId() : null;
+        String filter = status == null ? "" : status.trim().toUpperCase(java.util.Locale.ROOT);
+        if (!filter.isEmpty() && !java.util.Set.of("BOOKED", "WAITLISTED", "ATTENDED", "LEAVE", "NO_SHOW", "CANCELLED").contains(filter)) {
+            throw new BusinessException(ErrorCode.PARAM_ERROR, "预约状态无效");
+        }
+        String query = keyword == null ? "" : keyword.trim().toLowerCase(java.util.Locale.ROOT);
+        if (query.length() > 100) throw new BusinessException(ErrorCode.PARAM_ERROR, "搜索内容不能超过 100 字");
+        String pattern = query.isEmpty() ? "" : "%" + query.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
+        int current = Math.max(1, page), limit = Math.max(1, Math.min(100, size));
+        var result = bookingRepository.workbench(venueId, coachId, filter, pattern,
+                org.springframework.data.domain.PageRequest.of(current - 1, limit,
+                        org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC, "bookedAt", "id")));
+        var counts = new java.util.HashMap<String, Long>();
+        long total = 0;
+        for (Object[] row : bookingRepository.countWorkbenchStatuses(venueId, coachId)) {
+            long count = ((Number) row[1]).longValue();
+            counts.put(String.valueOf(row[0]), count);
+            total += count;
+        }
+        var summary = new BookingWorkbench.Summary(counts.getOrDefault("BOOKED", 0L), counts.getOrDefault("WAITLISTED", 0L),
+                counts.getOrDefault("ATTENDED", 0L), counts.getOrDefault("LEAVE", 0L), counts.getOrDefault("NO_SHOW", 0L),
+                counts.getOrDefault("CANCELLED", 0L), total);
+        return new BookingWorkbench(result.getContent().stream().map(BookingResponse::from).toList(),
+                result.getTotalElements(), current, limit, summary);
+    }
+
+    @Transactional(readOnly = true)
+    public List<BookingEntity> overdueList() {
+        return bookingRepository.findOverdue(SecurityUtil.isSuperAdmin() ? null : requireCurrentVenueId(),
+                SecurityUtil.hasRole("COACH") ? SecurityUtil.getCurrentUserId() : null, LocalDateTime.now());
     }
 
     @Transactional
@@ -85,6 +123,7 @@ public class BookingService {
         scheduleRepository.save(schedule);
         BookingEntity saved = bookingRepository.saveAndFlush(entity);
         training.reserve(saved, schedule, request.getEntitlementId());
+        personaService.markStale(member.getId(), "创建预约");
         return saved;
     }
 
@@ -155,7 +194,9 @@ public class BookingService {
         booking.setWaitlistPosition((int) bookingRepository.countByScheduleIdAndStatus(scheduleId, "WAITLISTED") + 1);
         booking.setCancelledAt(null);
         booking.setCancelReason(null);
-        return bookingRepository.save(booking);
+        BookingEntity saved = bookingRepository.save(booking);
+        personaService.markStale(member.getId(), "加入候补");
+        return saved;
     }
 
     @Transactional
@@ -201,6 +242,7 @@ public class BookingService {
         }
         BookingEntity saved = bookingRepository.save(entity);
         if ("BOOKED".equals(oldStatus)) promoteWaitlist(schedule);
+        personaService.markStale(entity.getMemberId(), "取消预约");
         return saved;
     }
 
@@ -215,7 +257,10 @@ public class BookingService {
             throw new BusinessException(ErrorCode.OPERATION_NOT_ALLOWED, "只有已预约记录可以签到");
         entity.setStatus("ATTENDED");
         entity.setCheckedInAt(LocalDateTime.now());
-        return bookingRepository.save(entity);
+        BookingEntity saved = bookingRepository.save(entity);
+        // 到店行为变化后画像必须失效，下一次读取按统一规则重算。
+        personaService.markStale(entity.getMemberId(), "课程签到");
+        return saved;
     }
 
     @Transactional
@@ -237,6 +282,7 @@ public class BookingService {
                 "《" + courseName(entity.getSchedule()) + "》未签到，已记录爽约；课包预占已释放、未扣次数。",
                 "BOOKING", entity.getId());
         training.release(id, "爽约记录，释放预占，不自动扣课");
+        personaService.markStale(entity.getMemberId(), "爽约记录");
         entity.setNoShowPenaltyPoints(Math.max(1, entity.getNoShowPenaltyPoints() == null ? 1 : entity.getNoShowPenaltyPoints() + 1));
         return bookingRepository.save(entity);
     }
@@ -249,11 +295,14 @@ public class BookingService {
             var next=candidate.get();
             var member=memberRepository.findById(next.getMemberId()).orElseThrow();
             if(!"ACTIVE".equals(member.getStatus())||Boolean.TRUE.equals(member.getBlacklistFlag())||!crossVenue.memberCanAccessVenue(member.getId(),member.getVenueId(),schedule.getVenueId())||!training.tryReserveWaitlist(next,schedule)) {
-                next.setStatus("CANCELLED");next.setCancelledAt(LocalDateTime.now());next.setCancelReason("候补失效：会员状态或私教课包不可用，请联系前台");next.setWaitlistPosition(null);bookingRepository.saveAndFlush(next);continue;
+                next.setStatus("CANCELLED");next.setCancelledAt(LocalDateTime.now());next.setCancelReason("候补失效：会员状态或私教课包不可用，请联系前台");next.setWaitlistPosition(null);bookingRepository.saveAndFlush(next);
+                personaService.markStale(next.getMemberId(), "候补失效取消");
+                continue;
             }
                     next.setStatus("BOOKED");
                     next.setWaitlistPosition(null);
                     bookingRepository.save(next);
+                    personaService.markStale(next.getMemberId(), "候补转正");
                     schedule.setEnrolledCount(schedule.getEnrolledCount() + 1);
                     scheduleRepository.save(schedule);
                     // 候补转正必须通知会员：否则他不知道已补上位，没来就会被记爽约

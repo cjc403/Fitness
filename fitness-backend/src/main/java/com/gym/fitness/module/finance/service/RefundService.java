@@ -39,6 +39,7 @@ public class RefundService {
     private final EntityManager em;
     private final com.gym.fitness.module.notice.service.NotificationService notifications;
     private final com.gym.fitness.module.booking.service.BookingService bookingService;
+    private final com.gym.fitness.module.persona.service.PersonaService personaService;
     public Quote quote(Long id){var e=lockEntitlement(id);values.refreshTime(e);return values.quoteLocked(e,serviceBlocks(e));}
     private List<String> serviceBlocks(MemberEntitlementEntity e){
         var blocks=new ArrayList<String>();if(e.getReservedUses()>0||lessons.findByMemberIdOrderByReservedAtDesc(e.getMemberId()).stream().anyMatch(l->Set.of("RESERVED","PENDING").contains(l.getStatus())))blocks.add("会员有预占课次或待签课，请先处理");
@@ -94,7 +95,7 @@ public class RefundService {
             var allocation=new RefundAllocationEntity();allocation.setRefundId(id);allocation.setFundingId(f.getId());allocation.setOrderId(order.getId());allocation.setAmountCents(share);allocation.setPaymentTransactionId(payment.getId());allocations.save(allocation);f.setRemainingCents(f.getRemainingCents()-share);funding.save(f);
         }
         a.setBalanceCents(0);a.setActiveRefundId(null);a.setVersion(a.getVersion()+1);accounts.save(a);values.event(a,"REFUND","REFUND:"+id,-cents,e.getRemainingUses()==null?null:-e.getRemainingUses(),shares);
-        e.setStatus("REFUNDED");if(e.getRemainingUses()!=null)e.setRemainingUses(0);entitlements.save(e);r.setStatus("PAID");r.setActiveEntitlementId(null);r.setChannel(channel);r.setExternalReference(reference);r.setPaidBy(SecurityUtil.getCurrentUserId());r.setPaidAt(request.occurredAt());r.setPaymentNote(request.note());refunds.saveAndFlush(r);audit(r,"PAY",request.note());notifications.notifyMember(r.getMemberId(),r.getVenueId(),"REFUND","退款已登记支付","退款单 "+r.getRefundNo()+" 已登记退款支付（¥"+Money.yuan(cents)+"），请留意到账。","REFUND",r.getId());return response(r);
+        e.setStatus("REFUNDED");if(e.getRemainingUses()!=null)e.setRemainingUses(0);entitlements.save(e);r.setStatus("PAID");personaService.markStale(r.getMemberId(),"退款已支付");r.setActiveEntitlementId(null);r.setChannel(channel);r.setExternalReference(reference);r.setPaidBy(SecurityUtil.getCurrentUserId());r.setPaidAt(request.occurredAt());r.setPaymentNote(request.note());refunds.saveAndFlush(r);audit(r,"PAY",request.note());notifications.notifyMember(r.getMemberId(),r.getVenueId(),"REFUND","退款已登记支付","退款单 "+r.getRefundNo()+" 已登记退款支付（¥"+Money.yuan(cents)+"），请留意到账。","REFUND",r.getId());return response(r);
     }
     @Transactional(readOnly=true) public List<Refund> list(){return toResponses(SecurityUtil.isSuperAdmin()?refunds.findAllByOrderByIdDesc():refunds.findByVenueIdOrderByIdDesc(SecurityUtil.getCurrentOrganizationId()));}
     @Transactional(readOnly=true) public List<MemberRefund> mine(){Long id=currentMemberId();return refunds.findByMemberIdOrderByIdDesc(id).stream().map(r->new MemberRefund(r.getId(),r.getRefundNo(),entitlements.findById(r.getEntitlementId()).orElseThrow().getEntitlementNo(),r.getStatus(),Money.yuan(r.getAmountCents()),r.getRequestedAt(),r.getApprovedAt(),r.getPaidAt())).toList();}

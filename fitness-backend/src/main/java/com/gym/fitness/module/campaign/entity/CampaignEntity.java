@@ -6,6 +6,7 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -58,6 +59,19 @@ public class CampaignEntity {
 
     @Column(name = "audience_count", nullable = false)
     private Integer audienceCount = 0;
+
+    /** 最近一次人工确认的完整会员 ID 列表（JSON 数组），发放时必须与当前人群完全一致。 */
+    @Column(name = "audience_snapshot", columnDefinition = "text")
+    private String audienceSnapshot;
+
+    /** 名单快照的 SHA-256，前端/日志只比对短指纹，不展示完整名单。 */
+    @Column(name = "audience_fingerprint", length = 64)
+    private String audienceFingerprint;
+
+    /** 乐观锁：草稿编辑与并发确认不能互相覆盖。 */
+    @Version
+    @Column(name = "version", nullable = false)
+    private Long version;
 
     @Column(name = "created_by")
     private Long createdBy;

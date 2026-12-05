@@ -113,9 +113,24 @@ public class CouponService {
 
     // ---------------------------------------------------------------- 发放
 
+    /**
+     * 普通发券入口：只返回张数，保持既有调用方兼容。
+     */
     @Transactional
     public int issue(Long templateId, IssueRequest request) {
-        CouponTemplateEntity template = templates.findById(templateId)
+        return issueDetailed(templateId, request).size();
+    }
+
+    /**
+     * 发放并返回本次实际创建的会员券 ID，顺序与请求里的 memberIds、每人数量一致。
+     *
+     * <p>活动发放需要把每一张券和服务对象精确绑定，不能再靠“模板 + 会员”反查，
+     * 否则会把普通渠道发的同模板券算进活动复盘。并发保护由模板行锁提供。</p>
+     */
+    @Transactional
+    public List<Long> issueDetailed(Long templateId, IssueRequest request) {
+        // 行锁必须放在库存校验之前：两个并发请求会在这里串行化。
+        CouponTemplateEntity template = templates.findByIdForUpdate(templateId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "优惠券模板不存在"));
         assertVenue(template.getVenueId());
         if (!"ACTIVE".equals(template.getStatus())) {
@@ -139,7 +154,7 @@ public class CouponService {
                     "发放数量超出剩余额度（剩余 " + Math.max(0, template.getTotalQuantity() - template.getIssuedQuantity()) + " 张）");
         }
         LocalDateTime now = LocalDateTime.now();
-        int issued = 0;
+        List<Long> couponIds = new ArrayList<>();
         for (MemberEntity member : targets) {
             for (int i = 0; i < perMember; i++) {
                 MemberCouponEntity coupon = new MemberCouponEntity();
@@ -152,13 +167,12 @@ public class CouponService {
                 coupon.setDiscountCents(0L);
                 coupon.setValidFrom(template.getValidFrom());
                 coupon.setValidUntil(template.getValidUntil());
-                memberCoupons.save(coupon);
-                issued++;
+                couponIds.add(memberCoupons.save(coupon).getId());
             }
         }
-        template.setIssuedQuantity(template.getIssuedQuantity() + issued);
+        template.setIssuedQuantity(template.getIssuedQuantity() + couponIds.size());
         templates.save(template);
-        return issued;
+        return couponIds;
     }
 
     // ---------------------------------------------------------------- 查询

@@ -61,4 +61,29 @@ public interface MemberPersonaRepository extends JpaRepository<MemberPersonaEnti
 
     @Query("select p from MemberPersonaEntity p where p.venueId = :venueId order by p.compositeScore desc")
     List<MemberPersonaEntity> findTopByVenue(@Param("venueId") Long venueId, Pageable pageable);
+
+    /**
+     * 需要重算的画像：被业务标脏、算法版本变化、超过 24 小时或已跨日。
+     *
+     * <p>用统一条件保证详情、列表、圈人和助手看到的是同一套新鲜度规则。</p>
+     */
+    @Query("select p from MemberPersonaEntity p"
+            + " where (:venueId is null or p.venueId = :venueId)"
+            + " and (coalesce(p.stale, true) = true or p.algorithmVersion <> :algorithmVersion"
+            + "      or p.computedAt < :cutoff or p.computedAt < :todayStart)"
+            + " order by p.computedAt asc")
+    List<MemberPersonaEntity> findStale(@Param("venueId") Long venueId,
+                                        @Param("algorithmVersion") String algorithmVersion,
+                                        @Param("cutoff") java.time.LocalDateTime cutoff,
+                                        @Param("todayStart") java.time.LocalDateTime todayStart,
+                                        Pageable pageable);
+
+    @Query("select count(p) from MemberPersonaEntity p"
+            + " where (:venueId is null or p.venueId = :venueId)"
+            + " and (coalesce(p.stale, true) = true or p.algorithmVersion <> :algorithmVersion"
+            + "      or p.computedAt < :cutoff or p.computedAt < :todayStart)")
+    long countStale(@Param("venueId") Long venueId,
+                    @Param("algorithmVersion") String algorithmVersion,
+                    @Param("cutoff") java.time.LocalDateTime cutoff,
+                    @Param("todayStart") java.time.LocalDateTime todayStart);
 }

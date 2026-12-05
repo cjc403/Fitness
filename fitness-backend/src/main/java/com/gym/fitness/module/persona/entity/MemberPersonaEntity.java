@@ -105,6 +105,24 @@ public class MemberPersonaEntity {
     @Column(name = "computed_at", nullable = false)
     private LocalDateTime computedAt;
 
+    /** 评分规则版本；规则变化后旧画像会被识别为过期，而不是继续冒充最新。 */
+    @Column(name = "algorithm_version", nullable = false, length = 24)
+    private String algorithmVersion = "legacy";
+
+    /** 业务变化或日期推移后置为 true，读取时按统一规则重算或明确展示过期。 */
+    @Column(name = "stale", nullable = false)
+    private Boolean stale = Boolean.TRUE;
+
+    @Column(name = "stale_reason", length = 200)
+    private String staleReason;
+
+    /** 最近一次重算尝试时间：失败也记录，避免“旧分数看起来像刚算过”。 */
+    @Column(name = "last_refresh_attempt_at")
+    private LocalDateTime lastRefreshAttemptAt;
+
+    @Column(name = "last_refresh_error", length = 500)
+    private String lastRefreshError;
+
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;

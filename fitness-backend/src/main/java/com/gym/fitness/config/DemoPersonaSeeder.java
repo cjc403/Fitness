@@ -4,6 +4,7 @@ import com.gym.fitness.module.auth.entity.SysUserEntity;
 import com.gym.fitness.module.booking.entity.BookingEntity;
 import com.gym.fitness.module.commercial.entity.MemberEntitlementEntity;
 import com.gym.fitness.module.commercial.entity.MembershipProductEntity;
+import com.gym.fitness.module.commercial.entity.PaymentTransactionEntity;
 import com.gym.fitness.module.commercial.entity.SalesOrderEntity;
 import com.gym.fitness.module.course.entity.CourseEntity;
 import com.gym.fitness.module.course.entity.CourseScheduleEntity;
@@ -26,6 +27,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -57,6 +59,7 @@ public class DemoPersonaSeeder implements ApplicationRunner {
 
     private final org.springframework.security.crypto.password.PasswordEncoder passwordEncoder;
     private final com.gym.fitness.module.persona.service.PersonaService personaService;
+    private final DemoEntitlementLedger ledger;
 
     private final Random rnd = new Random(20261022L);
 
@@ -237,8 +240,8 @@ public class DemoPersonaSeeder implements ApplicationRunner {
     private List<MembershipProductEntity> createProducts(Long venueId, Long adminId) {
         List<MembershipProductEntity> out = new ArrayList<>();
         Object[][] defs = {
-                {"月卡会员", "CARD", "MEMBERSHIP", "30 天不限次团课", 30, null, "299"},
-                {"季卡会员", "CARD", "MEMBERSHIP", "90 天不限次团课", 90, null, "799"},
+                {"月卡会员", "CARD", "MONTH_CARD", "30 天不限次团课", 30, null, "299"},
+                {"季卡会员", "CARD", "QUARTER_CARD", "90 天不限次团课", 90, null, "799"},
                 {"私教 10 次包", "PACKAGE", "PRIVATE_PACKAGE", "一对一体态与力量训练", 180, 10, "2680"},
                 {"私教 24 次包", "PACKAGE", "PRIVATE_PACKAGE", "长期陪跑与饮食建议", 365, 24, "5880"}
         };
@@ -265,27 +268,34 @@ public class DemoPersonaSeeder implements ApplicationRunner {
         List<CourseScheduleEntity> out = new ArrayList<>();
         String[] coachNames = {"演示教练 A", "演示教练 B"};
         LocalDate today = LocalDate.now();
-        // 过去 52 周 + 未来 4 周，每周 3 节
-        for (int week = -52; week <= 4; week++) {
-            for (int k = 0; k < 3; k++) {
-                CourseEntity course = courses.get((Math.abs(week) + k) % courses.size());
-                int hour = k == 1 ? 19 : (k == 0 ? 10 : 15);
-                LocalDateTime startTime = today.plusWeeks(week).with(java.time.DayOfWeek.MONDAY)
-                        .plusDays(k == 0 ? 0 : k == 1 ? 2 : 5).atTime(hour, 0);
-                if (startTime.isAfter(LocalDateTime.now().plusWeeks(4))) continue;
-                CourseScheduleEntity s = new CourseScheduleEntity();
-                s.setCourseId(course.getId());
-                s.setCoachId(coachId);
-                s.setCoachName(coachNames[(Math.abs(week) + k) % coachNames.length]);
-                s.setVenueId(venueId);
-                s.setScheduledStartTime(startTime);
-                s.setScheduledEndTime(startTime.plusMinutes(course.getDurationMinutes()));
-                s.setMaxStudents(course.getMaxCapacity());
-                s.setEnrolledCount(0);
-                s.setStatus(startTime.isBefore(LocalDateTime.now()) ? "COMPLETED" : "SCHEDULED");
-                s.setCreatedBy(adminId);
-                em.persist(s);
-                out.add(s);
+        // 只造过去 52 周的历史课；未来课表交给 DemoOperationsSeeder 统一排，
+        // 避免两个种子在同一天同一教练/教室排出重叠时段。
+        // 每天 3 个不重叠时段，保证 320 名会员的历史签到总量不超过真实容量。
+        for (int week = -52; week <= 0; week++) {
+            for (int day = 0; day < 7; day++) {
+                for (int k = 0; k < 3; k++) {
+                    CourseEntity course = courses.get((Math.abs(week) * 7 + day + k) % courses.size());
+                    int hour = k == 0 ? 10 : (k == 1 ? 15 : 19);
+                    LocalDateTime startTime = today.plusWeeks(week)
+                            .with(java.time.DayOfWeek.MONDAY).plusDays(day).atTime(hour, 0);
+                    // 本周还没开始的时段不在这里造，未来课表统一由 DemoOperationsSeeder 排，
+                    // 否则两个种子会在同一教练/教室排出重叠时段。
+                    if (!startTime.isBefore(LocalDateTime.now())) continue;
+
+                    CourseScheduleEntity s = new CourseScheduleEntity();
+                    s.setCourseId(course.getId());
+                    s.setCoachId(coachId);
+                    s.setCoachName(coachNames[(Math.abs(week) + day + k) % coachNames.length]);
+                    s.setVenueId(venueId);
+                    s.setScheduledStartTime(startTime);
+                    s.setScheduledEndTime(startTime.plusMinutes(course.getDurationMinutes()));
+                    s.setMaxStudents(course.getMaxCapacity());
+                    s.setEnrolledCount(0);
+                    s.setStatus(startTime.isBefore(LocalDateTime.now()) ? "COMPLETED" : "SCHEDULED");
+                    s.setCreatedBy(adminId);
+                    em.persist(s);
+                    out.add(s);
+                }
             }
         }
         em.flush();
@@ -361,6 +371,7 @@ public class DemoPersonaSeeder implements ApplicationRunner {
         for (int i = 0; i < memberIds.size(); i++) {
             Long memberId = memberIds.get(i);
             Segment seg = segmentOf(i);
+            LocalDateTime joined = joinDate(seg, today, i);
             int orderCount = switch (seg) {
                 case HIGH_VALUE_ACTIVE -> 3 + i % 3;
                 case STABLE -> 2;
@@ -372,6 +383,8 @@ public class DemoPersonaSeeder implements ApplicationRunner {
             for (int k = 0; k < orderCount; k++) {
                 MembershipProductEntity p = products.get((i + k) % products.size());
                 LocalDateTime paidAt = today.minusDays(20L * (orderCount - k) + i % 15).atTime(14, 0);
+                // 订单不能早于入会时间；时间顺序必须整条链路一致，而不是只改会员创建时间。
+                if (paidAt.isBefore(joined.plusHours(1))) paidAt = joined.plusHours(1);
                 if (paidAt.isAfter(LocalDateTime.now())) paidAt = LocalDateTime.now().minusDays(1);
 
                 SalesOrderEntity o = new SalesOrderEntity();
@@ -390,6 +403,19 @@ public class DemoPersonaSeeder implements ApplicationRunner {
                 em.persist(o);
                 em.flush();
 
+                // 订单必须有一条成功收款流水，否则财务报表与交班无法按真实流水追溯。
+                PaymentTransactionEntity payment = new PaymentTransactionEntity();
+                payment.setTransactionNo("DMTX" + String.format("%08d%04d", i, k));
+                payment.setOrderId(o.getId());
+                payment.setTransactionType("PAYMENT");
+                payment.setAmount(p.getPrice());
+                payment.setPaymentMethod("WECHAT");
+                payment.setStatus("SUCCESS");
+                payment.setExternalReference("DEMO-SEED");
+                payment.setOperatorId(operatorId);
+                payment.setOccurredAt(paidAt);
+                em.persist(payment);
+
                 MemberEntitlementEntity e = new MemberEntitlementEntity();
                 e.setEntitlementNo("DE" + yearOf(paidAt) + String.format("%03d%06d", i % 1000, i * 10 + k));
                 e.setMemberId(memberId);
@@ -402,9 +428,17 @@ public class DemoPersonaSeeder implements ApplicationRunner {
                 int total = p.getTotalUses() == null ? 0 : p.getTotalUses();
                 e.setTotalUses(total);
                 boolean alive = e.getValidUntil().isAfter(today) && !Segment.CHURNED.equals(seg);
-                e.setRemainingUses(alive ? Math.max(1, total - i % Math.max(1, total)) : 0);
+                // 期限卡（total=0）是不限次，remaining_uses 必须为 NULL；
+                // 课包才按次数递减，避免把“月卡”写成只剩 1 次。
+                e.setRemainingUses(total > 0
+                        ? (alive ? Math.max(1, total - i % total) : 0)
+                        : null);
                 e.setStatus(alive ? "ACTIVE" : "EXPIRED");
                 em.persist(e);
+                em.flush();
+
+                // 使用完整领域核对建立模拟剩余价值基准：来源、事件和期限段一起创建。
+                ledger.initialize(e, o, p);
             }
         }
         em.flush();
@@ -418,51 +452,77 @@ public class DemoPersonaSeeder implements ApplicationRunner {
                                            Long venueId) {
         LocalDate today = LocalDate.now();
         List<CourseScheduleEntity> past = scheduleList.stream()
-                .filter(s -> s.getScheduledStartTime().isBefore(LocalDateTime.now())).toList();
+                .filter(s -> s.getScheduledStartTime().isBefore(LocalDateTime.now()))
+                // 团课/普通课的历史签到不能占用私教课；私教容量为 1，只能由真实私教预约使用。
+                .filter(s -> s.getCourse() == null || !"PRIVATE".equals(s.getCourse().getType()))
+                .toList();
+        // 每个排课的占位人数：ATTENDED 与 NO_SHOW 占位，CANCELLED 不占。
+        java.util.Map<Long, Integer> occupied = new java.util.HashMap<>();
         for (int i = 0; i < memberIds.size(); i++) {
             Long memberId = memberIds.get(i);
             Segment seg = segmentOf(i);
+            LocalDateTime joined = joinDate(seg, today, i);
+            // 签到总量要与真实排课容量匹配，不能靠“每人几百次”造出超容量历史。
             int visits = switch (seg) {
-                case HIGH_VALUE_ACTIVE -> 90 + i % 40;
-                case STABLE -> 45 + i % 25;
-                case DECLINING -> 40 + i % 15;
-                case AT_RISK -> 25 + i % 15;
-                case CHURNED -> 12 + i % 10;
-                case NEW -> 1 + i % 4;
+                case HIGH_VALUE_ACTIVE -> 60 + i % 30;
+                case STABLE -> 35 + i % 20;
+                case DECLINING -> 30 + i % 12;
+                case AT_RISK -> 18 + i % 10;
+                case CHURNED -> 8 + i % 5;
+                case NEW -> 1 + i % 3;
             };
             Set<Long> used = new HashSet<>();
-            for (int k = 0; k < visits && !past.isEmpty(); k++) {
+            int created = 0;
+            // 允许跳过已满/入会前的排课，但最多尝试 3 倍次数，避免死循环。
+            for (int k = 0; k < visits * 3 && created < visits && !past.isEmpty(); k++) {
                 int pick = schedulePick(seg, i, k, past.size());
                 CourseScheduleEntity s = past.get(pick);
                 if (!used.add(s.getId())) continue;
+                // 会员不可能参加入会之前的课。
+                if (s.getScheduledStartTime().isBefore(joined)) continue;
+                int roll = (i + k) % 100;
+                String status = roll < 84 ? "ATTENDED" : roll < 95 ? "CANCELLED" : "NO_SHOW";
+                boolean occupies = !"CANCELLED".equals(status);
+                int max = s.getMaxStudents() == null ? 20 : s.getMaxStudents();
+                if (occupies && occupied.getOrDefault(s.getId(), 0) >= max) continue;
+                LocalDateTime start = s.getScheduledStartTime();
+                LocalDateTime bookedAt = start.minusDays(2);
+                if (bookedAt.isBefore(joined)) bookedAt = joined.plusMinutes(10);
+                if (bookedAt.isAfter(start)) bookedAt = start.minusMinutes(10);
+
                 BookingEntity b = new BookingEntity();
                 b.setScheduleId(s.getId());
                 b.setMemberId(memberId);
-                b.setBookedAt(s.getScheduledStartTime().minusDays(2));
-                int roll = (i + k) % 100;
-                if (roll < 84) {
-                    b.setStatus("ATTENDED");
-                    b.setCheckedInAt(s.getScheduledStartTime().minusMinutes(5));
-                } else if (roll < 95) {
-                    b.setStatus("CANCELLED");
-                    b.setCancelledAt(s.getScheduledStartTime().minusHours(4));
+                b.setBookedAt(bookedAt);
+                b.setStatus(status);
+                if ("ATTENDED".equals(status)) {
+                    LocalDateTime checkIn = start.minusMinutes(5);
+                    if (checkIn.isBefore(joined)) continue;
+                    b.setCheckedInAt(checkIn);
+                } else if ("CANCELLED".equals(status)) {
+                    LocalDateTime cancelledAt = start.minusHours(4);
+                    b.setCancelledAt(cancelledAt.isBefore(joined) ? joined.plusMinutes(5) : cancelledAt);
                     b.setCancelReason("行程冲突");
-                } else {
-                    b.setStatus("NO_SHOW");
                 }
                 em.persist(b);
+                if (occupies) occupied.merge(s.getId(), 1, Integer::sum);
+                created++;
             }
 
-            // 体测：稳定/衰退/高价值有连续记录，便于看趋势
+            // 体测：稳定/衰退/高价值有连续记录，便于看趋势；全部晚于入会日期。
             if (seg == Segment.HIGH_VALUE_ACTIVE || seg == Segment.STABLE || seg == Segment.DECLINING) {
-                int records = 3 + i % 4;
+                int possible = (int) Math.max(1, ChronoUnit.DAYS.between(joined.toLocalDate(), today) / 30);
+                int records = Math.min(3 + i % 4, possible);
+                LocalDate first = joined.toLocalDate().plusDays(7);
                 double weight = 55 + (i % 40);
                 double fat = 18 + (i % 12);
                 for (int r = records; r >= 1; r--) {
+                    LocalDate measuredOn = first.plusDays(30L * (records - r));
+                    if (measuredOn.isAfter(today)) break;
                     BodyMeasurementEntity bm = new BodyMeasurementEntity();
                     bm.setMemberId(memberId);
                     bm.setVenueId(venueId);
-                    bm.setMeasuredOn(today.minusDays(30L * r).minusDays(i % 7));
+                    bm.setMeasuredOn(measuredOn);
                     String goal = GOALS[i % GOALS.length];
                     if ("FAT_LOSS".equals(goal)) {
                         weight = weight - 1.2;
@@ -478,6 +538,12 @@ public class DemoPersonaSeeder implements ApplicationRunner {
                 }
             }
         }
+        // 占位数必须与真实预约状态一致，且不得超过容量。
+        for (CourseScheduleEntity s : scheduleList) {
+            int occ = occupied.getOrDefault(s.getId(), 0);
+            int max = s.getMaxStudents() == null ? occ : s.getMaxStudents();
+            s.setEnrolledCount(Math.min(occ, max));
+        }
         em.flush();
     }
 
@@ -487,7 +553,9 @@ public class DemoPersonaSeeder implements ApplicationRunner {
         // past 列表按时间从早到晚排列：近期 = 高索引，早期 = 低索引
         return switch (seg) {
             case HIGH_VALUE_ACTIVE, STABLE -> size - 1 - (i * 7 + k) % Math.max(1, size * 4 / 10);
-            case CHURNED -> (i * 5 + k) % Math.max(1, size * 3 / 10);
+            // 流失预警与已流失会员集中在过去 60% 的课（约 5–12 个月前），
+            // 保证“最近到店”足够久，同时分散到足够多的排课、不会因为容量不足而丢记录。
+            case AT_RISK, CHURNED -> (i * 5 + k) % Math.max(1, size * 6 / 10);
             default -> (i * 3 + k * 5) % size;
         };
     }

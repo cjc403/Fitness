@@ -70,6 +70,20 @@ class RefundFinanceIntegrationTest {
     JsonNode call(String method,String path,String who,Object body)throws Exception {return json.readTree(response(method,path,who,body).body());}
     JsonNode ok(String method,String path,String who,Object body)throws Exception {var r=call(method,path,who,body);assertTrue(r.has("code"),r.toString());assertEquals(0,r.path("code").asInt(),r.toString());return r.path("data");}
     JsonNode quote()throws Exception{return ok("GET","/api/v1/finance/entitlements/"+entitlementId+"/quote","admin",null);}
+    @Test void verifiedAccountWithoutFundingMustNotOfferARefundableAmount()throws Exception {
+        funding.deleteAll(funding.findByEntitlementIdOrderByOrderIdAsc(entitlementId));
+        var q=quote();
+        assertEquals("INCONSISTENT",q.path("verificationStatus").asText());
+        assertTrue(q.path("refundableAmount").isNull(),"缺资金来源时不能把账面数冒充可退金额");
+        assertTrue(q.path("blockedReasons").toString().contains("资金"));
+    }
+    @Test void verifiedTermAccountWithoutServicePeriodsMustBeBlocked()throws Exception {
+        termSale();periods.deleteAll(periods.findByEntitlementIdOrderByIdAsc(entitlementId));
+        var q=quote();
+        assertEquals("INCONSISTENT",q.path("verificationStatus").asText());
+        assertTrue(q.path("refundableAmount").isNull());
+        assertTrue(q.path("blockedReasons").toString().contains("服务"));
+    }
     @Test void oldRefundCannotBypassApproval()throws Exception {
         var r=call("POST","/api/v1/commercial/entitlements/"+entitlementId+"/refund","admin",Map.of("amount",10,"paymentMethod","CASH","reason","退剩余"));
         assertNotEquals(0,r.path("code").asInt(),"Old direct refund must be rejected");assertEquals(new BigDecimal("0.00"),orders.findById(orderId).orElseThrow().getRefundedAmount().setScale(2));

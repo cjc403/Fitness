@@ -6,6 +6,8 @@ import com.gym.fitness.module.campaign.dto.CampaignDtos.AudienceRule;
 import com.gym.fitness.module.campaign.dto.CampaignDtos.CampaignRequest;
 import com.gym.fitness.module.campaign.entity.CampaignEntity;
 import com.gym.fitness.module.campaign.service.CampaignService;
+import com.gym.fitness.module.commercial.entity.MemberEntitlementEntity;
+import com.gym.fitness.module.commercial.entity.MembershipProductEntity;
 import com.gym.fitness.module.commercial.entity.SalesOrderEntity;
 import com.gym.fitness.module.coupon.entity.CouponTemplateEntity;
 import com.gym.fitness.module.course.entity.CourseEntity;
@@ -68,6 +70,7 @@ public class DemoOperationsSeeder implements ApplicationRunner {
     private EntityManager em;
 
     private final CampaignService campaignService;
+    private final DemoEntitlementLedger ledger;
     private final PlatformTransactionManager txManager;
 
     private final Random rnd = new Random(20261023L);
@@ -96,6 +99,13 @@ public class DemoOperationsSeeder implements ApplicationRunner {
 
         int rooms = ensureRooms(venue) + alignPrivateRoom(venue);
         int leads = ensureLeads(venue, salesId) + repairConvertedLeads(venue);
+        // 已有交班（含历史演示班次）时不再补造新收款；历史缺账由显式的演示数据修复流程处理。
+        Long existingShifts = em.createQuery(
+                        "select count(s) from CashShiftEntity s where s.venueId = :v", Long.class)
+                .setParameter("v", venue.getId()).getSingleResult();
+        if (existingShifts == null || existingShifts == 0) {
+            ensureShiftPayments(venue, receptionId);
+        }
         int shifts = ensureShifts(venue, receptionId, managerId);
         int plans = ensurePlans(venue, coachId);
         int schedules = ensureUpcomingSchedules(venue, coachId, managerId);
@@ -301,19 +311,122 @@ public class DemoOperationsSeeder implements ApplicationRunner {
 
     /* ==================== 交班与日结 ==================== */
 
+    /**
+     * 为最近三个营业日生成可追溯的收款：订单 → 成功流水 → 权益 → 价值账户。
+     * 交班汇总直接从这些真实流水按渠道汇总，不再写一套和流水无关的“演示数字”。
+     */
+    private void ensureShiftPayments(VenueEntity venue, Long receptionId) {
+        Long existing = em.createQuery(
+                        "select count(p) from PaymentTransactionEntity p where p.externalReference like 'DEMO-SHIFT-%'",
+                        Long.class).getSingleResult();
+        if (existing != null && existing > 0) return;
+
+        List<MemberEntity> members = em.createQuery(
+                        "select m from MemberEntity m where m.venueId = :v and m.status = 'ACTIVE' order by m.id",
+                        MemberEntity.class)
+                .setParameter("v", venue.getId()).setMaxResults(40).getResultList();
+        List<MembershipProductEntity> products = em.createQuery(
+                        "select p from MembershipProductEntity p where p.venueId = :v and p.status = 'ACTIVE' order by p.id",
+                        MembershipProductEntity.class)
+                .setParameter("v", venue.getId()).setMaxResults(4).getResultList();
+        if (members.isEmpty() || products.isEmpty()) return;
+
+        LocalDate today = LocalDate.now();
+        String[] channels = {"CASH", "WECHAT", "ALIPAY", "CARD"};
+        long[] baseCents = {320000L, 450000L, 280000L, 650000L};
+        for (int daysAgo = 3; daysAgo >= 1; daysAgo--) {
+            LocalDate businessDate = today.minusDays(daysAgo);
+            for (int c = 0; c < channels.length; c++) {
+                MemberEntity member = members.get((daysAgo * 4 + c) % members.size());
+                MembershipProductEntity product = products.get(c % products.size());
+                long amountCents = baseCents[c] + daysAgo * 10000L;
+                BigDecimal amount = BigDecimal.valueOf(amountCents, 2);
+                LocalDateTime paidAt = businessDate.atTime(10 + c * 2, 15);
+
+                SalesOrderEntity order = new SalesOrderEntity();
+                order.setOrderNo("DMSH" + businessDate.toString().replace("-", "") + c);
+                order.setOrderType("NEW");
+                order.setMemberId(member.getId());
+                order.setProductId(product.getId());
+                order.setVenueId(venue.getId());
+                order.setOriginalAmount(amount);
+                order.setPaidAmount(amount);
+                order.setPaymentMethod(channels[c]);
+                order.setStatus("PAID");
+                order.setOperatorId(receptionId);
+                order.setPaidAt(paidAt);
+                order.setCreatedAt(paidAt);
+                em.persist(order);
+                em.flush();
+
+                PaymentTransactionEntity payment = new PaymentTransactionEntity();
+                payment.setTransactionNo("DMTXSH" + businessDate.toString().replace("-", "") + c);
+                payment.setOrderId(order.getId());
+                payment.setTransactionType("PAYMENT");
+                payment.setAmount(amount);
+                payment.setPaymentMethod(channels[c]);
+                payment.setStatus("SUCCESS");
+                payment.setExternalReference("DEMO-SHIFT-" + businessDate + "-" + channels[c]);
+                payment.setOperatorId(receptionId);
+                payment.setOccurredAt(paidAt);
+                em.persist(payment);
+
+                MemberEntitlementEntity entitlement = new MemberEntitlementEntity();
+                entitlement.setEntitlementNo("DESH" + businessDate.toString().replace("-", "") + c);
+                entitlement.setMemberId(member.getId());
+                entitlement.setProductId(product.getId());
+                entitlement.setSourceOrderId(order.getId());
+                entitlement.setVenueId(venue.getId());
+                entitlement.setVenueScope("SINGLE");
+                entitlement.setValidFrom(businessDate);
+                int days = product.getValidityDays() == null ? 30 : product.getValidityDays();
+                entitlement.setValidUntil(businessDate.plusDays(days));
+                int total = product.getTotalUses() == null ? 0 : product.getTotalUses();
+                entitlement.setTotalUses(total);
+                entitlement.setRemainingUses(total > 0 ? total : null);
+                entitlement.setStatus(entitlement.getValidUntil().isAfter(today) ? "ACTIVE" : "EXPIRED");
+                em.persist(entitlement);
+                em.flush();
+
+                ledger.initialize(entitlement, order, product);
+            }
+        }
+        em.flush();
+    }
+
     private int ensureShifts(VenueEntity venue, Long receptionId, Long managerId) {
         Long existing = em.createQuery("select count(s) from CashShiftEntity s where s.venueId = :v", Long.class)
                 .setParameter("v", venue.getId()).getSingleResult();
         if (existing != null && existing > 0) return 0;
 
         LocalDate today = LocalDate.now();
-        // baseline_payment_id 非空：取当前最大流水，表示"这之前的历史不再计入本班"
-        long baseline = em.createQuery("select coalesce(max(p.id), 0) from PaymentTransactionEntity p", Long.class)
-                .getSingleResult();
         int made = 0;
         // 过去三天：已提交、店长已复核，其中一天留一点现金差异（演示"差异说明"）
         for (int daysAgo = 3; daysAgo >= 1; daysAgo--) {
             LocalDate businessDate = today.minusDays(daysAgo);
+            java.util.Map<String, Long> sums = new java.util.HashMap<>();
+            for (Object[] row : em.createQuery(
+                            "select p.paymentMethod, sum(p.amount) from PaymentTransactionEntity p"
+                                    + " where p.externalReference like :prefix and p.status = 'SUCCESS'"
+                                    + " group by p.paymentMethod", Object[].class)
+                    .setParameter("prefix", "DEMO-SHIFT-" + businessDate + "-%").getResultList()) {
+                sums.put((String) row[0], ((BigDecimal) row[1]).setScale(2, java.math.RoundingMode.HALF_UP)
+                        .movePointRight(2).longValue());
+            }
+            long cash = sums.getOrDefault("CASH", 0L);
+            long wechat = sums.getOrDefault("WECHAT", 0L);
+            long alipay = sums.getOrDefault("ALIPAY", 0L);
+            long card = sums.getOrDefault("CARD", 0L);
+            long refund = 0L;
+            long cashActual = daysAgo == 3 ? cash - 5000L : cash;  // 有一天现金短款 50 元
+            long system = cash + wechat + alipay + card;
+            long baseline = em.createQuery(
+                            "select coalesce(max(p.id), 0) from PaymentTransactionEntity p where p.occurredAt < :start",
+                            Long.class).setParameter("start", businessDate.atStartOfDay()).getSingleResult();
+            long cutoff = em.createQuery(
+                            "select coalesce(max(p.id), 0) from PaymentTransactionEntity p where p.occurredAt < :end",
+                            Long.class).setParameter("end", businessDate.plusDays(1).atStartOfDay()).getSingleResult();
+
             CashShiftEntity s = new CashShiftEntity();
             s.setVenueId(venue.getId());
             s.setShiftNo("CS-DEMO-" + businessDate);
@@ -326,20 +439,12 @@ public class DemoOperationsSeeder implements ApplicationRunner {
             s.setClosedAt(businessDate.atTime(21, 30));
             s.setReviewedBy(managerId);
             s.setReviewedAt(businessDate.atTime(22, 0));
-            s.setNote("演示班次");
+            s.setNote("演示班次（金额由真实模拟流水汇总）");
             s.setBaselinePaymentId(baseline);
             s.setOpeningPaymentId(baseline);
+            s.setCutoffPaymentId(cutoff);
             s.setHandoverNote("钥匙、门禁卡已交接，器械归位完成");
-
-            long cash = (28 + rnd.nextInt(12)) * 10000L;      // 2800 ~ 3900 元
-            long wechat = (36 + rnd.nextInt(20)) * 10000L;
-            long alipay = (20 + rnd.nextInt(14)) * 10000L;
-            long card = (46 + rnd.nextInt(24)) * 10000L;
-            long refund = daysAgo == 2 ? 68000L : 0L;
-            long cashActual = daysAgo == 3 ? cash - 5000L : cash;  // 有一天现金短款 50 元
             if (daysAgo == 3) s.setDifferenceReason("现金短款 50 元，监控回看为找零差错，已由当班前台补足");
-
-            long system = cash + wechat + alipay + card;
             s.setSystemReceipts(system);
             s.setSystemRefunds(refund);
             s.setActualReceipts(system - 5000L * (daysAgo == 3 ? 1 : 0));
@@ -355,6 +460,8 @@ public class DemoOperationsSeeder implements ApplicationRunner {
         }
 
         // 今天：一个进行中的班次，演示现场可以点"交班"
+        long todayBaseline = em.createQuery(
+                        "select coalesce(max(p.id), 0) from PaymentTransactionEntity p", Long.class).getSingleResult();
         CashShiftEntity open = new CashShiftEntity();
         open.setVenueId(venue.getId());
         open.setActiveVenueId(venue.getId());
@@ -365,8 +472,8 @@ public class DemoOperationsSeeder implements ApplicationRunner {
         open.setOpenedBy(receptionId);
         open.setOpenedAt(today.atTime(9, 0));
         open.setNote("今日早班（演示）");
-        open.setBaselinePaymentId(baseline);
-        open.setOpeningPaymentId(baseline);
+        open.setBaselinePaymentId(todayBaseline);
+        open.setOpeningPaymentId(todayBaseline);
         open.setSystemReceipts(0L);
         open.setSystemRefunds(0L);
         em.persist(open);
@@ -589,8 +696,9 @@ public class DemoOperationsSeeder implements ApplicationRunner {
                 sc.setScheduledEndTime(start.plusMinutes(60));
                 int max = priv ? 1 : 16;
                 sc.setMaxStudents(max);
-                // 留一些空位、也造一些"快满"的课，占用率才有区分
-                sc.setEnrolledCount(priv ? 0 : Math.min(max, (day + s) % 12));
+                // 未来课表不预占座位：enrolled_count 必须与真实 BOOKED 预约数一致，
+                // 不能为了“看起来快满”写一个没有预约支撑的数字。
+                sc.setEnrolledCount(0);
                 sc.setStatus("SCHEDULED");
                 sc.setCreatedBy(operatorId);
                 em.persist(sc);
@@ -763,7 +871,7 @@ public class DemoOperationsSeeder implements ApplicationRunner {
         // 不在这里 try/catch：异常会把事务标记成 rollback-only，兜住反而更糟。
         // 真失败时由 ensureCampaigns 整体回滚（= 没有活动演示数据），不影响启动。
         var view = campaignService.create(venueId, operatorId,
-                new CampaignRequest(name, type, startAt, endAt, rule, couponTemplateId));
+                new CampaignRequest(name, type, startAt, endAt, rule, couponTemplateId, null));
         return view.id();
     }
 

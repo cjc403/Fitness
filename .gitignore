@@ -45,5 +45,8 @@ deploy/linux/*.zip
 # Vite build cache
 fitness-frontend/.vite/
 
+# 前端构建压缩包（发布时临时产物，由 npm run build 重新生成）
+fitness-frontend/dist.tar.gz
+
 # 未审计的原始 QA 证据（含截图/日志，可能含敏感数据）—— 不公开
 /docs/qa/agent-v2-20261017/
