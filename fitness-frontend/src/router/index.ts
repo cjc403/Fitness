@@ -23,6 +23,12 @@ const routes: Array<RouteRecordRaw> = [
     meta: { requiresAuth: true }
   },
   {
+    path: '/bigscreen',
+    name: 'BigScreen',
+    component: () => import('@/views/BigScreen.vue'),
+    meta: { title: '数据大屏', requiresAuth: true, permissions: ['DASHBOARD_READ'] }
+  },
+  {
     path: '/',
     component: () => import('@/layouts/AdminLayout.vue'),
     redirect: () => homeForRole(getUserInfo()?.role),

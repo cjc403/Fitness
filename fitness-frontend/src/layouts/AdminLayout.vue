@@ -50,7 +50,7 @@ import { computed, onMounted, onUnmounted, provide, ref, watch, watchEffect } fr
 import { useRoute } from 'vue-router'
 import { useAuthStore } from '@/store/modules/auth'
 import { ElMessage } from 'element-plus'
-import { ArrowDown, Bell, ChatDotRound, Collection, CreditCard, Expand, Fold, MagicStick, Odometer, OfficeBuilding, Tickets, TrendCharts, User, UserFilled } from '@element-plus/icons-vue'
+import { ArrowDown, Bell, ChatDotRound, Collection, CreditCard, Expand, Fold, MagicStick, Monitor, Odometer, OfficeBuilding, Tickets, TrendCharts, User, UserFilled } from '@element-plus/icons-vue'
 import AssistantPanel from '@/components/AssistantPanel.vue'
 import PwaInstall from '@/components/PwaInstall.vue'
 import { ROLE_NAMES } from '@/utils/auth'
@@ -104,6 +104,7 @@ const userInfo = computed(() => authStore.userInfo)
 const menuItems = [
   { path: '/dashboard', label: '经营看板', icon: Odometer, permission: 'DASHBOARD_READ' },
   { path: '/analytics', label: '经营分析', icon: TrendCharts, permission: 'DASHBOARD_READ' },
+  { path: '/bigscreen', label: '数据大屏', icon: Monitor, permission: 'DASHBOARD_READ' },
   { path: '/messages', label: '消息与渠道', icon: Bell, permission: 'MEMBER_READ' },
   // 站内消息对所有登录角色开放；会员用会员中心的「消息」页签，所以这里用 roles 只给员工看菜单
   { path: '/chat', label: '站内消息', icon: ChatDotRound, roles: ['SUPER_ADMIN', 'MANAGER', 'COACH', 'RECEPTION', 'SALES'] },

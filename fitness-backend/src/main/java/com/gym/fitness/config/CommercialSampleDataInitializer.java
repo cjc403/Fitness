@@ -48,6 +48,12 @@ public class CommercialSampleDataInitializer implements ApplicationRunner {
         Map<Long, List<MembershipProductEntity>> productMap = new HashMap<>();
         for (VenueEntity venue : venueList) productMap.put(venue.getId(), seedProducts(venue, admin));
 
+        // 演示店（DEMO-VENUE）的会员与权益由 demo 种子（DemoPersonaSeeder / DemoShowcaseSeeder）负责，
+        // 这里不再给演示店会员补示例订单 —— 否则会造出没有价值账户的权益，破坏演示数据的财务一致性。
+        Set<Long> demoVenueIds = new HashSet<>();
+        for (VenueEntity venue : venueList) {
+            if ("DEMO-VENUE".equals(venue.getCode())) demoVenueIds.add(venue.getId());
+        }
         List<MemberEntity> memberList = members.findAll();
         memberList.forEach(member -> {
             if (member.getAccessToken() == null) {
@@ -57,6 +63,7 @@ public class CommercialSampleDataInitializer implements ApplicationRunner {
         });
         int seeded = 0;
         for (MemberEntity member : memberList) {
+            if (demoVenueIds.contains(member.getVenueId())) continue;
             if (!"ACTIVE".equals(member.getStatus()) || Boolean.TRUE.equals(member.getBlacklistFlag())) continue;
             if (!entitlements.findByMemberIdOrderByIdDesc(member.getId()).isEmpty()) continue;
             List<MembershipProductEntity> available = productMap.get(member.getVenueId());

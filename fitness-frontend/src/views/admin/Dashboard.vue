@@ -2,7 +2,7 @@
   <div class="dashboard" v-loading="loading">
     <WorkspaceHero>
       <template #heading><span>GOOD {{ period }}, {{ userInfo?.realName || '管理员' }}</span><h1>今天也要让每一次训练更有价值。</h1><p>{{ today }} · {{ userInfo?.organizationName }} 经营概览</p></template>
-      <template #actions><el-button @click="$router.push('/courses')"><el-icon><Calendar /></el-icon> 查看排课</el-button><el-button type="primary" @click="$router.push('/bookings')"><el-icon><Plus /></el-icon> 新增预约</el-button></template>
+      <template #actions><el-button type="primary" plain @click="$router.push('/bigscreen')"><el-icon><TrendCharts /></el-icon> 打开数据大屏</el-button><el-button @click="$router.push('/courses')"><el-icon><Calendar /></el-icon> 查看排课</el-button><el-button type="primary" @click="$router.push('/bookings')"><el-icon><Plus /></el-icon> 新增预约</el-button></template>
     </WorkspaceHero>
     <el-alert v-if="overdueCount>0" type="warning" :closable="false" class="overdue-alert">
       <template #title><div class="overdue-title"><span>还有 <strong>{{ overdueCount }}</strong> 条预约已结束但未核销 —— 这些记录会一直挡住会员申请退款</span><el-button type="warning" size="small" @click="$router.push('/bookings')">去处理</el-button></div></template>
