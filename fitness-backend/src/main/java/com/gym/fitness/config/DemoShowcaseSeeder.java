@@ -2,6 +2,14 @@ package com.gym.fitness.config;
 
 import com.gym.fitness.module.auth.entity.SysUserEntity;
 import com.gym.fitness.module.booking.entity.BookingEntity;
+import com.gym.fitness.module.cashshift.entity.CashShiftChannelEntity;
+import com.gym.fitness.module.cashshift.entity.CashShiftEntity;
+import com.gym.fitness.module.cashshift.entity.CashShiftEventEntity;
+import com.gym.fitness.module.cashshift.entity.CashShiftPaymentEntity;
+import com.gym.fitness.module.cashshift.service.CashShiftLedger;
+import com.gym.fitness.module.coupon.entity.MemberCouponEntity;
+import com.gym.fitness.module.course.entity.RoomEntity;
+import com.gym.fitness.module.member.entity.BodyMeasurementEntity;
 import com.gym.fitness.module.chat.entity.DirectMessageEntity;
 import com.gym.fitness.module.commercial.entity.AccessRecordEntity;
 import com.gym.fitness.module.commercial.entity.MemberEntitlementEntity;
@@ -56,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * 演示「全功能」种子：把演示店的数据补齐到「今天」，并覆盖此前为空的模块。
@@ -101,49 +110,83 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
     @Override
     @Transactional
     public void run(ApplicationArguments args) {
-        VenueEntity venue = demoVenue();
-        if (venue == null) {
+        VenueEntity demo = venueByCode(VENUE_CODE);
+        if (demo == null) {
             log.info("[demo-showcase] 还没有演示店，跳过（先跑 DemoPersonaSeeder）");
             return;
         }
         Long adminId = userId("admin");
-        Long managerId = userId("demo_manager");
-        Long coachId = userId("demo_coach");
-        Long salesId = userId("demo_sales");
-        Long receptionId = userId("demo_reception");
-        if (managerId == null || coachId == null || salesId == null || receptionId == null) {
-            log.info("[demo-showcase] 演示店账号缺失，跳过");
+        Long hqManager = userId("manager");
+        Long hqReception = userId("reception");
+        Long hqSales = userId("advisor01") != null ? userId("advisor01") : userId("advisor");
+        if (hqSales == null) hqSales = hqManager;
+
+        // 演示店：数据最全（344 会员）
+        runVenue(demo, adminId, ensureCoaches(demo, adminId, userId("demo_coach")),
+                userId("demo_manager"), userId("demo_sales"), userId("demo_reception"),
+                24, 95000, "1991000");
+
+        // 总部：admin 默认所在场馆，也必须有完整数据
+        VenueEntity hq = venueByCode("HEADQUARTERS");
+        if (hq != null && hqManager != null && hqReception != null) {
+            runVenue(hq, adminId, ensureCoaches(hq, adminId, null),
+                    hqManager, hqSales != null ? hqSales : hqManager, hqReception,
+                    85, 91000, "1392000");
+        }
+        // 滨江店
+        VenueEntity bj = venueByCode("BINJIANG");
+        if (bj != null && hqManager != null && hqReception != null) {
+            runVenue(bj, adminId, ensureCoaches(bj, adminId, null),
+                    hqManager, hqSales != null ? hqSales : hqManager, hqReception,
+                    56, 92000, "1393000");
+        }
+    }
+
+    private void runVenue(VenueEntity venue, Long adminId, List<Long> coachIds, Long managerId,
+                          Long salesId, Long receptionId, int newMembers, int memberNoBase, String phonePrefix) {
+        if (coachIds.isEmpty() || managerId == null || salesId == null || receptionId == null) {
+            log.info("[demo-showcase] {} 账号缺失，跳过", venue.getCode());
             return;
         }
-
-        List<Long> coachIds = ensureCoaches(venue, adminId, coachId);
+        Long coachId = coachIds.get(0);
+        int rooms = ensureRooms(venue, adminId);
         int courses = ensureCourses(venue, adminId);
-        int newMembers = ensureRecentMembers(venue, coachId, adminId);
+        int addedMembers = ensureRecentMembers(venue, coachId, adminId, newMembers, memberNoBase, phonePrefix);
         int schedules = ensureRecentSchedules(venue, coachIds, adminId);
         int bookings = ensureRecentBookings(venue);
         int orders = ensureRecentOrders(venue, managerId, receptionId);
         int historyOrders = ensureHistoricOrders(venue, managerId, receptionId);
         int reviews = ensureReviews(venue);
-        int followUps = ensureFollowUps(venue, managerId);
+        int followUps = ensureFollowUps(venue, salesId);
         int privates = ensurePrivateLessons(venue, coachIds);
         int leads = ensureMoreLeads(venue, salesId);
         int plans = ensureMoreTrainingPlans(venue, coachId);
         int settlements = ensureCommissionAndSettlements(venue, coachIds, managerId);
         int notices = ensureNotificationsAndAccess(venue, managerId, coachId, receptionId);
+        int measures = ensureBodyMeasurements(venue, coachId);
+        int shifts = ensureCashShifts(venue, receptionId, managerId);
+        int coupons = ensureMemberCoupons(venue);
 
         // 数据补齐后重算画像：新会员要有画像，老会员的活跃度也要反映刚补的近期签到
         int rebuilt = -1;
         try {
             rebuilt = personaService.rebuild(venue.getId()).processed();
         } catch (Exception ex) {
-            log.warn("[demo-showcase] 画像重建失败（不影响种子）：{}", ex.getMessage());
+            log.warn("[demo-showcase] {} 画像重建失败（不影响种子）：{}", venue.getCode(), ex.getMessage());
         }
 
-        log.info("[demo-showcase] 完成：新课 {} / 新会员 {} / 新排课 {} / 新预约 {} / 新订单 {}+{}历史 / 评价 {} / 回访 {} / 私教 {} / 潜客 {} / 训练计划 {} / 结算 {} / 消息门禁 {} / 画像重建 {}",
-                courses, newMembers, schedules, bookings, orders, historyOrders, reviews, followUps, privates, leads, plans, settlements, notices, rebuilt);
+        log.info("[demo-showcase] {} 完成：教室 +{} / 新课 {} / 新会员 {} / 新排课 {} / 新预约 {} / 新订单 {}+{}历史 / 评价 {} / 回访 {} / 私教 {} / 潜客 {} / 计划 {} / 结算 {} / 消息门禁 {} / 体测 {} / 交班 {} / 券 {} / 画像 {}",
+                venue.getName(), rooms, courses, addedMembers, schedules, bookings, orders, historyOrders,
+                reviews, followUps, privates, leads, plans, settlements, notices, measures, shifts, coupons, rebuilt);
     }
 
     /* ==================== 基础 ==================== */
+
+    private VenueEntity venueByCode(String code) {
+        List<VenueEntity> list = em.createQuery("select v from VenueEntity v where v.code = :c", VenueEntity.class)
+                .setParameter("c", code).getResultList();
+        return list.isEmpty() ? null : list.get(0);
+    }
 
     private VenueEntity demoVenue() {
         List<VenueEntity> list = em.createQuery("select v from VenueEntity v where v.code = :c", VenueEntity.class)
@@ -209,10 +252,12 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
         return made;
     }
 
-    /** 本月新会员：让「本月新增」「新客」画像都有真实数据。 */
-    private int ensureRecentMembers(VenueEntity venue, Long coachId, Long adminId) {
-        long exists = ((Number) em.createQuery("select count(m) from MemberEntity m where m.venueId = :v and m.phone like '1991%'")
-                .setParameter("v", venue.getId()).getSingleResult()).longValue();
+    /** 本月新会员：让「本月新增」「新客」画像都有真实数据（按门店手机号前缀幂等）。 */
+    private int ensureRecentMembers(VenueEntity venue, Long coachId, Long adminId,
+                                    int count, int memberNoBase, String phonePrefix) {
+        long exists = ((Number) em.createQuery(
+                        "select count(m) from MemberEntity m where m.venueId = :v and m.phone like :p")
+                .setParameter("v", venue.getId()).setParameter("p", phonePrefix + "%").getSingleResult()).longValue();
         if (exists > 0) return 0;
 
         int year = LocalDate.now().getYear();
@@ -220,13 +265,13 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
         LocalDate today = LocalDate.now();
         LocalDateTime now = LocalDateTime.now();
         int made = 0;
-        for (int i = 0; i < 24; i++) {
+        for (int i = 0; i < count; i++) {
             boolean male = i % 2 == 0;
             MemberEntity m = new MemberEntity();
-            m.setMemberNo("FC" + year + String.format("%05d", 95000 + i));
+            m.setMemberNo("FC" + year + String.format("%05d", memberNoBase + i));
             m.setRealName(SURNAMES[i % SURNAMES.length] + GIVEN[i % GIVEN.length]);
-            m.setPhone("1991000" + String.format("%04d", i));
-            m.setEmail("newcomer" + i + "@example.com");
+            m.setPhone(phonePrefix + String.format("%04d", i));
+            m.setEmail("newcomer" + memberNoBase + "-" + i + "@example.com");
             m.setGender(male ? "男" : "女");
             m.setBirthday(LocalDate.of(1984 + i % 20, i % 12 + 1, i % 27 + 1));
             m.setVenueId(venue.getId());
@@ -248,35 +293,68 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
     }
 
     private List<Long> ensureCoaches(VenueEntity venue, Long adminId, Long existingCoachId) {
-        String[][] defs = {
-                {"demo_coach2", "林教练", "国家健身教练职业资格，擅长增肌与力量训练"},
-                {"demo_coach3", "周教练", "ACE 认证教练，专注减脂与体能提升"},
-                {"demo_coach4", "陈教练", "普拉提与体态康复方向，8 年带教经验"}
-        };
+        String code = venue.getCode() == null ? "" : venue.getCode();
         Long roleId = coachRoleId();
-        for (String[] d : defs) {
-            if (userId(d[0]) != null) continue;
-            SysUserEntity u = new SysUserEntity();
-            u.setUsername(d[0]);
-            u.setPasswordHash(passwordEncoder.encode("password"));
-            u.setRealName(d[1]);
-            u.setRoleId(roleId);
-            u.setVenueId(venue.getId());
-            u.setCoach(Boolean.TRUE);
-            u.setStatus("ACTIVE");
-            u.setMustChangePassword(Boolean.FALSE);
-            u.setSessionVersion(0L);
-            u.setCreatedBy(adminId);
-            em.persist(u);
+        if (VENUE_CODE.equals(code)) {
+            createCoachIfMissing("demo_coach2", "林教练", "国家健身教练职业资格，擅长增肌与力量训练", venue, adminId, roleId);
+            createCoachIfMissing("demo_coach3", "周教练", "ACE 认证教练，专注减脂与体能提升", venue, adminId, roleId);
+            createCoachIfMissing("demo_coach4", "陈教练", "普拉提与体态康复方向，8 年带教经验", venue, adminId, roleId);
+        } else if ("BINJIANG".equals(code)) {
+            createCoachIfMissing("coach_bj2", "滨江周教练", "专注团课节奏与心肺训练", venue, adminId, roleId);
+            createCoachIfMissing("coach_bj3", "滨江林教练", "力量与体态方向，擅长小班教学", venue, adminId, roleId);
         }
         em.flush();
-        List<Long> ids = new ArrayList<>();
-        for (String name : new String[]{"demo_coach", "demo_coach2", "demo_coach3", "demo_coach4"}) {
-            Long id = userId(name);
-            if (id != null) ids.add(id);
+        List<Long> ids = em.createQuery(
+                        "select u.id from SysUserEntity u, RoleEntity r where u.roleId = r.id and r.code = 'COACH' and u.venueId = :v order by u.id",
+                        Long.class).setParameter("v", venue.getId()).getResultList();
+        List<Long> out = new ArrayList<>(ids);
+        if (existingCoachId != null && !out.contains(existingCoachId)) out.add(existingCoachId);
+        return out;
+    }
+
+    private void createCoachIfMissing(String username, String realName, String intro,
+                                      VenueEntity venue, Long adminId, Long roleId) {
+        if (userId(username) != null) return;
+        SysUserEntity u = new SysUserEntity();
+        u.setUsername(username);
+        u.setPasswordHash(passwordEncoder.encode("password"));
+        u.setRealName(realName);
+        u.setRoleId(roleId);
+        u.setVenueId(venue.getId());
+        u.setCoach(Boolean.TRUE);
+        u.setStatus("ACTIVE");
+        u.setMustChangePassword(Boolean.FALSE);
+        u.setSessionVersion(0L);
+        u.setCreatedBy(adminId);
+        em.persist(u);
+    }
+
+    /** 门店没有教室就建三间（操课房 A/B + 私教区）；有教室但没有「私教区」就补一间。 */
+    private int ensureRooms(VenueEntity venue, Long adminId) {
+        List<String> names = em.createQuery("select r.name from RoomEntity r where r.venueId = :v", String.class)
+                .setParameter("v", venue.getId()).getResultList();
+        boolean hasPrivate = names.stream().anyMatch(n -> n != null && n.contains("私教"));
+        int made = 0;
+        if (names.isEmpty()) {
+            made += room(venue, "操课房 A", 20);
+            made += room(venue, "操课房 B", 16);
+            made += room(venue, "私教区", 2);
+        } else if (!hasPrivate) {
+            made += room(venue, "私教区", 2);
         }
-        if (existingCoachId != null && !ids.contains(existingCoachId)) ids.add(existingCoachId);
-        return ids;
+        if (made > 0) em.flush();
+        return made;
+    }
+
+    private int room(VenueEntity venue, String name, int capacity) {
+        RoomEntity r = new RoomEntity();
+        r.setVenueId(venue.getId());
+        r.setName(name);
+        r.setCapacity(capacity);
+        r.setStatus("ACTIVE");
+        r.setNote("演示数据");
+        em.persist(r);
+        return 1;
     }
 
     /* ==================== 近期排课 ==================== */
@@ -507,13 +585,22 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
         return made;
     }
 
-    /** 会员 id → 入会时间（用来拦住「入会前就上课 / 开卡」这类违约数据）。 */
+    /**
+     * 会员 id → 入会时间（用来拦住「入会前就上课 / 开卡」这类违约数据）。
+     * 走原生 SQL 读库里的真实 created_at：同一事务里刚建的会员，一级缓存里还是 @CreationTimestamp 的「现在」，
+     * 会被误判定成「入会晚于上课/付款」，导致整个门店一条订单都生成不了。
+     */
     private Map<Long, LocalDateTime> memberJoinedAt(VenueEntity venue) {
         Map<Long, LocalDateTime> out = new HashMap<>();
         @SuppressWarnings("unchecked")
-        List<Object[]> rows = em.createQuery("select m.id, m.createdAt from MemberEntity m where m.venueId = :v")
+        List<Object[]> rows = em.createNativeQuery(
+                        "select id, created_at from member where venue_id = :v")
                 .setParameter("v", venue.getId()).getResultList();
-        for (Object[] r : rows) out.put(((Number) r[0]).longValue(), (LocalDateTime) r[1]);
+        for (Object[] r : rows) {
+            Object t = r[1];
+            if (t instanceof java.sql.Timestamp ts) out.put(((Number) r[0]).longValue(), ts.toLocalDateTime());
+            else if (t instanceof LocalDateTime ldt) out.put(((Number) r[0]).longValue(), ldt);
+        }
         return out;
     }
 
@@ -530,7 +617,8 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
 
     private int ensureRecentOrders(VenueEntity venue, Long managerId, Long receptionId) {
         long exists = ((Number) em.createQuery(
-                        "select count(o) from SalesOrderEntity o where o.orderNo like 'DMO26S%'").getSingleResult()).longValue();
+                        "select count(o) from SalesOrderEntity o where o.venueId = :v and o.orderNo like 'DMO26S%'")
+                .setParameter("v", venue.getId()).getSingleResult()).longValue();
         if (exists > 0) return 0;
 
         LocalDateTime now = LocalDateTime.now();
@@ -545,15 +633,29 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
         Map<Long, LocalDateTime> joinedAt = memberJoinedAt(venue);
         String[] methods = {"WECHAT", "ALIPAY", "CASH", "CARD"};
         int made = 0;
+        // 先排出 60 个付款时间并升序：保证流水 id 与发生时间同序（交班台账按 id 区间核对），且每个门店今天都有收款
+        List<LocalDateTime> times = new ArrayList<>();
+        LocalDate today = LocalDate.now();
         for (int i = 0; i < 60; i++) {
+            LocalDateTime paidAt;
+            if (i < 4) {
+                paidAt = now.minusMinutes(15 + i * 25L).withNano(0);
+                if (paidAt.toLocalDate().isBefore(today)) paidAt = today.atTime(0, 5 + i); // 今天凌晨刚过
+            } else {
+                paidAt = now.minusDays(1 + rnd.nextInt(29)).minusHours(rnd.nextInt(10)).withNano(0);
+            }
+            times.add(paidAt);
+        }
+        times.sort(null);
+        for (int i = 0; i < times.size(); i++) {
             MembershipProductEntity p = products.get(rnd.nextInt(products.size()));
-            LocalDateTime paidAt = now.minusDays(rnd.nextInt(30)).minusHours(rnd.nextInt(10)).withNano(0);
-            if (paidAt.isAfter(now)) paidAt = now.minusMinutes(30);
+            LocalDateTime paidAt = times.get(i);
             Long memberId = pickMemberJoinedBefore(joinedAt, memberIds, paidAt);
             if (memberId == null) continue;
 
+            String vtag = String.valueOf(venue.getId());
             SalesOrderEntity o = new SalesOrderEntity();
-            o.setOrderNo(ORDER_PREFIX + String.format("%08d", i));
+            o.setOrderNo(ORDER_PREFIX + vtag + String.format("%07d", i));
             o.setOrderType(i % 3 == 0 ? "NEW" : "RENEW");
             o.setMemberId(memberId);
             o.setProductId(p.getId());
@@ -570,7 +672,7 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
             em.flush();
 
             PaymentTransactionEntity pay = new PaymentTransactionEntity();
-            pay.setTransactionNo("DMTX26S" + String.format("%08d", i));
+            pay.setTransactionNo("DMTX26S" + vtag + String.format("%07d", i));
             pay.setOrderId(o.getId());
             pay.setTransactionType("PAYMENT");
             pay.setAmount(p.getPrice());
@@ -582,7 +684,7 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
             em.persist(pay);
 
             MemberEntitlementEntity e = new MemberEntitlementEntity();
-            e.setEntitlementNo("DE26S" + String.format("%08d", i));
+            e.setEntitlementNo("DE26S" + vtag + String.format("%07d", i));
             e.setMemberId(memberId);
             e.setProductId(p.getId());
             e.setSourceOrderId(o.getId());
@@ -597,10 +699,9 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
             e.setStatus("ACTIVE");
             em.persist(e);
             em.flush();
-            try {
+            if (VENUE_CODE.equals(venue.getCode())) {
+                // 价值账基准只允许建立在演示店（DemoEntitlementLedger 白名单）；其他门店的权益按正常流程懒建账户
                 ledger.initialize(e, o, p);
-            } catch (Exception ex) {
-                log.warn("[demo-showcase] 订单 {} 的价值账基准建立失败：{}", o.getOrderNo(), ex.getMessage());
             }
             made++;
         }
@@ -610,8 +711,9 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
 
     /** 历史订单（半年前）：让近 12 个月的营收曲线不是前 5 个月全 0。 */
     private int ensureHistoricOrders(VenueEntity venue, Long managerId, Long receptionId) {
-        long exists = ((Number) em.createQuery("select count(o) from SalesOrderEntity o where o.orderNo like 'DMO26T%'")
-                .getSingleResult()).longValue();
+        long exists = ((Number) em.createQuery(
+                        "select count(o) from SalesOrderEntity o where o.venueId = :v and o.orderNo like 'DMO26T%'")
+                .setParameter("v", venue.getId()).getSingleResult()).longValue();
         if (exists > 0) return 0;
         LocalDate today = LocalDate.now();
         List<Long> memberIds = em.createQuery(
@@ -633,8 +735,9 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
                 Long memberId = pickMemberJoinedBefore(joinedAt, memberIds, paidAt);
                 if (memberId == null) continue;
                 int i = seq++;
+                String vtag = String.valueOf(venue.getId());
                 SalesOrderEntity o = new SalesOrderEntity();
-                o.setOrderNo("DMO26T" + String.format("%08d", i));
+                o.setOrderNo("DMO26T" + vtag + String.format("%07d", i));
                 o.setOrderType(i % 2 == 0 ? "NEW" : "RENEW");
                 o.setMemberId(memberId);
                 o.setProductId(p.getId());
@@ -651,7 +754,7 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
                 em.flush();
 
                 PaymentTransactionEntity pay = new PaymentTransactionEntity();
-                pay.setTransactionNo("DMTX26T" + String.format("%08d", i));
+                pay.setTransactionNo("DMTX26T" + vtag + String.format("%07d", i));
                 pay.setOrderId(o.getId());
                 pay.setTransactionType("PAYMENT");
                 pay.setAmount(p.getPrice());
@@ -663,7 +766,7 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
                 em.persist(pay);
 
                 MemberEntitlementEntity e = new MemberEntitlementEntity();
-                e.setEntitlementNo("DE26T" + String.format("%08d", i));
+                e.setEntitlementNo("DE26T" + vtag + String.format("%07d", i));
                 e.setMemberId(memberId);
                 e.setProductId(p.getId());
                 e.setSourceOrderId(o.getId());
@@ -680,10 +783,8 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
                 e.setStatus(alive ? "ACTIVE" : "EXPIRED");
                 em.persist(e);
                 em.flush();
-                try {
+                if (VENUE_CODE.equals(venue.getCode())) {
                     ledger.initialize(e, o, p);
-                } catch (Exception ex) {
-                    log.warn("[demo-showcase] 历史订单 {} 的价值账建立失败：{}", o.getOrderNo(), ex.getMessage());
                 }
                 made++;
             }
@@ -1007,7 +1108,7 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
                 ev.setType("FOLLOW_UP");
                 ev.setContent(eventContents[(i + k) % eventContents.length]);
                 ev.setOutcome(k == 0 ? "CONTACTED" : "INTERESTED");
-                ev.setRequestKey("demo-le-" + i + "-" + k);
+                ev.setRequestKey("demo-le-" + venue.getId() + "-" + i + "-" + k);
                 ev.setRequestFingerprint(String.format("%064x", 90000L + i * 10 + k));
                 ev.setCreatedAt(created.plusHours(3 + k * 26));
                 em.persist(ev);
@@ -1058,7 +1159,7 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
         List<Long> memberIds = em.createQuery(
                         "select m.id from MemberEntity m where m.venueId = :v and m.status = 'ACTIVE' "
                                 + "and not exists (select 1 from TrainingPlanEntity p where p.memberId = m.id) order by m.id", Long.class)
-                .setParameter("v", venue.getId()).setMaxResults(28).getResultList();
+                .setParameter("v", venue.getId()).setMaxResults(40).getResultList();
         if (memberIds.isEmpty()) return 0;
         String coachName = userRealName(coachId);
         String[][] templates = {{"减脂 12 周", "FAT_LOSS"}, {"增肌基础期", "MUSCLE_GAIN"},
@@ -1358,6 +1459,320 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
                 em.flush();
             }
         }
+
+        // 会员本人的站内消息（会员中心「消息」页签）
+        long memberNotices = ((Number) em.createQuery(
+                        "select count(n) from NotificationEntity n where n.venueId = :v and n.memberId is not null")
+                .setParameter("v", venue.getId()).getSingleResult()).longValue();
+        if (memberNotices < 5) {
+            @SuppressWarnings("unchecked")
+            List<Object[]> linked = em.createQuery(
+                            "select m.id, m.userId from MemberEntity m where m.venueId = :v and m.userId is not null")
+                    .setParameter("v", venue.getId()).getResultList();
+            String[][] msgs = {
+                    {"预约成功", "您的团课预约已确认，请提前 10 分钟到店签到。", "BOOKING"},
+                    {"优惠券到账", "您有一张新的优惠券已发放到账户，可在「我的优惠券」查看。", "COUPON"},
+                    {"体测提醒", "距离上次体测已有一段时间，建议预约一次体测更新数据。", "SYSTEM"},
+                    {"课时提醒", "您的私教课包剩余次数不多，可联系教练安排续课。", "MEMBERSHIP"},
+                    {"课程评价邀请", "您刚参加完一节课程，欢迎给教练打个分。", "COURSE"}
+            };
+            LocalDateTime now = LocalDateTime.now();
+            for (Object[] r : linked) {
+                Long mid = ((Number) r[0]).longValue();
+                Long uid = ((Number) r[1]).longValue();
+                for (int k = 0; k < msgs.length; k++) {
+                    NotificationEntity n = new NotificationEntity();
+                    n.setRecipientUserId(uid);
+                    n.setMemberId(mid);
+                    n.setVenueId(venue.getId());
+                    n.setCategory(msgs[k][2]);
+                    n.setTitle(msgs[k][0]);
+                    n.setBody(msgs[k][1]);
+                    n.setReadAt(k % 2 == 0 ? null : now.minusDays(k));
+                    n.setCreatedAt(now.minusDays(k).minusHours(2));
+                    em.persist(n);
+                    made++;
+                }
+            }
+            em.flush();
+        }
         return made;
+    }
+
+    /* ==================== 体测档案（所有会员） ==================== */
+
+    private int ensureBodyMeasurements(VenueEntity venue, Long recorderId) {
+        @SuppressWarnings("unchecked")
+        List<Object[]> members = em.createQuery(
+                        "select m.id, m.createdAt, m.trainingGoal, m.gender from MemberEntity m where m.venueId = :v "
+                                + "and not exists (select 1 from BodyMeasurementEntity b where b.memberId = m.id) order by m.id")
+                .setParameter("v", venue.getId()).getResultList();
+        if (members.isEmpty()) return 0;
+        LocalDate today = LocalDate.now();
+        String[] goals = {"FAT_LOSS", "MUSCLE_GAIN", "ENDURANCE", "POSTURE"};
+        int made = 0;
+        for (int idx = 0; idx < members.size(); idx++) {
+            Object[] r = members.get(idx);
+            Long memberId = ((Number) r[0]).longValue();
+            LocalDate joined = r[1] == null ? today.minusDays(120) : ((LocalDateTime) r[1]).toLocalDate();
+            String goal = r[2] == null ? goals[idx % goals.length] : String.valueOf(r[2]);
+            boolean male = "男".equals(String.valueOf(r[3]));
+            int count = 2 + idx % 2; // 2~3 条
+            LocalDate first = joined.plusDays(7);
+            if (first.isAfter(today)) first = joined; // 入会不足 7 天：最早只能测在入会当天，绝不能早于入会
+            double weight = (male ? 72 : 58) + (idx % 15);
+            double fat = (male ? 20 : 26) + (idx % 8) * 0.7;
+            double muscle = (male ? 52 : 38) + (idx % 6);
+            double waist = (male ? 84 : 72) + (idx % 10);
+            for (int k = 0; k < count; k++) {
+                LocalDate measuredOn = first.plusDays(30L * k);
+                if (measuredOn.isAfter(today)) break;
+                if ("FAT_LOSS".equals(goal)) { weight -= 1.6; fat -= 1.1; waist -= 1.2; }
+                else if ("MUSCLE_GAIN".equals(goal)) { weight += 0.9; muscle += 0.6; }
+                else { weight -= 0.3; }
+                BodyMeasurementEntity bm = new BodyMeasurementEntity();
+                bm.setMemberId(memberId);
+                bm.setVenueId(venue.getId());
+                bm.setMeasuredOn(measuredOn);
+                bm.setWeightKg(round1(weight));
+                bm.setBodyFatRate(round1(fat));
+                bm.setMuscleKg(round1(muscle));
+                bm.setWaistCm(round1(waist));
+                bm.setChestCm(round1(male ? 96 + idx % 5 : 86 + idx % 6));
+                bm.setHipCm(round1(male ? 97 + idx % 4 : 94 + idx % 5));
+                bm.setRestingHeartRate(62 + idx % 12);
+                bm.setNote("演示数据");
+                bm.setRecordedBy(recorderId);
+                em.persist(bm);
+                made++;
+            }
+        }
+        em.flush();
+        return made;
+    }
+
+    /* ==================== 交班与日结（近 14 天 + 今天） ==================== */
+
+    private int ensureCashShifts(VenueEntity venue, Long receptionId, Long managerId) {
+        LocalDate today = LocalDate.now();
+        LocalDateTime now = LocalDateTime.now();
+
+        // 清理历史遗留的「进行中」班次（早于今天），否则 active_venue_id 唯一约束会挡住今天的新班次
+        @SuppressWarnings("unchecked")
+        List<Long> staleOpen = em.createQuery(
+                        "select s.id from CashShiftEntity s where s.venueId = :v and s.status = 'OPEN' and s.businessDate < :d")
+                .setParameter("v", venue.getId()).setParameter("d", today).getResultList();
+        for (Long sid : staleOpen) {
+            em.createNativeQuery("delete from cash_shift_event where shift_id = :id").setParameter("id", sid).executeUpdate();
+            em.createNativeQuery("delete from cash_shift_payment where shift_id = :id").setParameter("id", sid).executeUpdate();
+            em.createNativeQuery("delete from cash_shift_channel where shift_id = :id").setParameter("id", sid).executeUpdate();
+            em.createNativeQuery("delete from cash_shift where id = :id").setParameter("id", sid).executeUpdate();
+        }
+        em.flush();
+
+        int made = 0;
+        for (int d = 14; d >= 1; d--) {
+            LocalDate date = today.minusDays(d);
+            if (shiftExists(venue, date)) continue;
+            made += createClosedShift(venue, date, dayPayments(venue, date), "", receptionId, managerId);
+        }
+        if (!shiftExists(venue, today)) {
+            List<Object[]> todays = dayPayments(venue, today);
+            if (!todays.isEmpty()) {
+                made += createClosedShift(venue, today, todays, "AM", receptionId, managerId);
+            }
+            // 当前进行中的班次：从最新一笔流水之后开始（实时收款为 0，相当于晚班刚开班）
+            long maxId = maxPaymentId(venue);
+            LocalDateTime openTime = now.isBefore(today.atTime(12, 0)) ? now : today.atTime(12, 0);
+            CashShiftEntity open = new CashShiftEntity();
+            open.setVenueId(venue.getId());
+            open.setActiveVenueId(venue.getId());
+            open.setShiftNo("CS-" + venue.getId() + "-" + today + "-OPEN");
+            open.setBusinessDate(today);
+            open.setStatus("OPEN");
+            open.setVersion(0L);
+            open.setOpenedBy(receptionId);
+            open.setOpenedAt(openTime);
+            open.setNote("今日进行中班次（演示）");
+            open.setBaselinePaymentId(maxId);
+            open.setOpeningPaymentId(maxId);
+            open.setSystemReceipts(0L);
+            open.setSystemRefunds(0L);
+            em.persist(open);
+            em.flush();
+            cashEvent(open, receptionId, "OPEN", "开班", "demo-shift-" + open.getId() + "-open", openTime);
+            made++;
+        }
+        em.flush();
+        return made;
+    }
+
+    private boolean shiftExists(VenueEntity venue, LocalDate date) {
+        Long n = em.createQuery("select count(s) from CashShiftEntity s where s.venueId = :v and s.businessDate = :d", Long.class)
+                .setParameter("v", venue.getId()).setParameter("d", date).getSingleResult();
+        return n != null && n > 0;
+    }
+
+    private long maxPaymentId(VenueEntity venue) {
+        Long v = em.createQuery(
+                        "select coalesce(max(p.id), 0) from PaymentTransactionEntity p, SalesOrderEntity o "
+                                + "where o.id = p.orderId and o.venueId = :v and p.status = 'SUCCESS' "
+                                + "and p.transactionType in ('PAYMENT','REFUND')", Long.class)
+                .setParameter("v", venue.getId()).getSingleResult();
+        return v == null ? 0L : v;
+    }
+
+    /** 某一天（按发生时间）的全部成功收退款流水。 */
+    private List<Object[]> dayPayments(VenueEntity venue, LocalDate date) {
+        return em.createQuery(
+                        "select p.id, p.transactionNo, p.orderId, p.transactionType, p.paymentMethod, p.amount, p.occurredAt, p.operatorId "
+                                + "from PaymentTransactionEntity p, SalesOrderEntity o where o.id = p.orderId and o.venueId = :v "
+                                + "and p.status = 'SUCCESS' and p.transactionType in ('PAYMENT','REFUND') "
+                                + "and p.occurredAt >= :s and p.occurredAt < :e order by p.occurredAt, p.id")
+                .setParameter("v", venue.getId())
+                .setParameter("s", date.atStartOfDay())
+                .setParameter("e", date.plusDays(1).atStartOfDay())
+                .getResultList();
+    }
+
+    /** 把某天的流水做成一个已复核班次：渠道汇总、流水快照、审计事件都齐。 */
+    private int createClosedShift(VenueEntity venue, LocalDate date, List<Object[]> rows, String label,
+                                  Long receptionId, Long managerId) {
+        if (rows == null || rows.isEmpty()) return 0;
+        Map<String, long[]> sys = new LinkedHashMap<>();
+        for (String c : new String[]{"CASH", "WECHAT", "ALIPAY", "CARD"}) sys.put(c, new long[2]);
+        List<CashShiftPaymentEntity> snaps = new ArrayList<>();
+        long minId = Long.MAX_VALUE, maxId = 0L;
+        for (Object[] r : rows) {
+            long pid = ((Number) r[0]).longValue();
+            minId = Math.min(minId, pid);
+            maxId = Math.max(maxId, pid);
+            long amountCents = ((BigDecimal) r[5]).movePointRight(2).longValue();
+            String ch = CashShiftLedger.channel((String) r[4]);
+            String type = (String) r[3];
+            sys.computeIfAbsent(ch, k -> new long[2]);
+            sys.get(ch)["PAYMENT".equals(type) ? 0 : 1] += amountCents;
+            CashShiftPaymentEntity sp = new CashShiftPaymentEntity();
+            sp.setPaymentTransactionId(pid);
+            sp.setTransactionNo((String) r[1]);
+            sp.setOrderId(((Number) r[2]).longValue());
+            sp.setTransactionType(type);
+            sp.setChannel(ch);
+            sp.setAmountCents(amountCents);
+            sp.setOccurredAt((LocalDateTime) r[6]);
+            sp.setOperatorId(r[7] == null ? null : ((Number) r[7]).longValue());
+            sp.setCarriedOver(false);
+            snaps.add(sp);
+        }
+        boolean diffDay = date.getDayOfMonth() % 9 == 0;
+        long sr = 0, sf = 0, ar = 0, af = 0;
+        for (Map.Entry<String, long[]> e : sys.entrySet()) {
+            long r0 = e.getValue()[0], f0 = e.getValue()[1];
+            long a0 = r0;
+            if (diffDay && "CASH".equals(e.getKey()) && r0 >= 5000) a0 = r0 - 5000;
+            sr += r0; sf += f0; ar += a0; af += f0;
+        }
+        CashShiftEntity s = new CashShiftEntity();
+        s.setVenueId(venue.getId());
+        s.setShiftNo("CS-" + venue.getId() + "-" + date + (label == null || label.isEmpty() ? "" : "-" + label));
+        s.setBusinessDate(date);
+        s.setStatus("APPROVED");
+        s.setVersion(2L);
+        s.setOpenedBy(receptionId);
+        s.setOpenedAt(date.atTime(9, 0));
+        s.setSubmittedBy(receptionId);
+        s.setClosedAt(date.atTime(21, 30));
+        s.setReviewedBy(managerId);
+        s.setReviewedAt(date.atTime(22, 0));
+        s.setReviewReason("账实核对一致");
+        s.setNote("演示班次（按当日成功流水汇总）");
+        s.setHandoverNote("钥匙、门禁卡已交接，器械归位完成");
+        s.setBaselinePaymentId(minId - 1);
+        s.setOpeningPaymentId(minId - 1);
+        s.setCutoffPaymentId(maxId);
+        s.setLedgerFingerprint(CashShiftLedger.fingerprint(snaps));
+        s.setSystemReceipts(sr);
+        s.setSystemRefunds(sf);
+        s.setActualReceipts(ar);
+        s.setActualRefunds(af);
+        if (diffDay && sr > 0) s.setDifferenceReason("现金短款 50 元，监控回看为找零差错，已由当班前台补足");
+        em.persist(s);
+        em.flush();
+
+        for (Map.Entry<String, long[]> e : sys.entrySet()) {
+            long r0 = e.getValue()[0], f0 = e.getValue()[1];
+            long a0 = (diffDay && "CASH".equals(e.getKey()) && r0 >= 5000) ? r0 - 5000 : r0;
+            CashShiftChannelEntity ch = new CashShiftChannelEntity();
+            ch.setShiftId(s.getId());
+            ch.setChannel(e.getKey());
+            ch.setSystemReceipts(r0);
+            ch.setSystemRefunds(f0);
+            ch.setActualReceipts(a0);
+            ch.setActualRefunds(f0);
+            em.persist(ch);
+        }
+        for (CashShiftPaymentEntity sp : snaps) {
+            sp.setShiftId(s.getId());
+            em.persist(sp);
+        }
+        cashEvent(s, receptionId, "OPEN", "开班", "demo-shift-" + s.getId() + "-open", s.getOpenedAt());
+        cashEvent(s, receptionId, "SUBMIT", "交班提交", "demo-shift-" + s.getId() + "-submit", s.getClosedAt());
+        cashEvent(s, managerId, "APPROVE", "账实核对无误，同意复核", "demo-shift-" + s.getId() + "-approve", s.getReviewedAt());
+        em.flush();
+        return 1;
+    }
+
+    private void cashEvent(CashShiftEntity s, Long actorId, String action, String content, String key, LocalDateTime at) {
+        CashShiftEventEntity e = new CashShiftEventEntity();
+        e.setShiftId(s.getId());
+        e.setActorId(actorId);
+        e.setAction(action);
+        e.setContent(content);
+        e.setCreatedAt(at);
+        e.setRequestKey(key);
+        e.setRequestFingerprint(String.format("%064x", Math.abs(key.hashCode())));
+        em.persist(e);
+    }
+
+    /* ==================== 会员优惠券 ==================== */
+
+    private int ensureMemberCoupons(VenueEntity venue) {
+        long existing = ((Number) em.createQuery("select count(c) from MemberCouponEntity c where c.venueId = :v")
+                .setParameter("v", venue.getId()).getSingleResult()).longValue();
+        if (existing >= 20) return 0;
+        List<Long> tplIds = em.createQuery(
+                        "select t.id from CouponTemplateEntity t where t.venueId = :v and t.status = 'ACTIVE' order by t.id", Long.class)
+                .setParameter("v", venue.getId()).getResultList();
+        if (tplIds.isEmpty()) return 0;
+        List<Long> linked = em.createQuery(
+                        "select m.id from MemberEntity m where m.venueId = :v and m.userId is not null order by m.id", Long.class)
+                .setParameter("v", venue.getId()).getResultList();
+        List<Long> all = em.createQuery(
+                        "select m.id from MemberEntity m where m.venueId = :v and m.status = 'ACTIVE' order by m.id", Long.class)
+                .setParameter("v", venue.getId()).getResultList();
+        if (all.isEmpty()) return 0;
+        LocalDate today = LocalDate.now();
+        int made = 0;
+        for (int i = 0; i < 40; i++) {
+            Long memberId = i < linked.size() ? linked.get(i) : all.get(rnd.nextInt(all.size()));
+            MemberCouponEntity c = new MemberCouponEntity();
+            c.setCouponTemplateId(tplIds.get(i % tplIds.size()));
+            c.setMemberId(memberId);
+            c.setVenueId(venue.getId());
+            c.setCode("DEMO-MC-" + venue.getId() + "-" + UUID.randomUUID().toString().substring(0, 12));
+            c.setStatus("UNUSED");
+            c.setIssuedAt(LocalDateTime.now().minusDays(rnd.nextInt(20)).minusHours(rnd.nextInt(10)));
+            c.setDiscountCents(0L);
+            c.setValidFrom(today.minusDays(10));
+            c.setValidUntil(today.plusDays(60));
+            em.persist(c);
+            made++;
+        }
+        em.flush();
+        return made;
+    }
+
+    private static BigDecimal round1(double v) {
+        return BigDecimal.valueOf(Math.round(v * 10) / 10.0);
     }
 }
