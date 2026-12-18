@@ -154,7 +154,9 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
         int addedMembers = ensureRecentMembers(venue, coachId, adminId, newMembers, memberNoBase, phonePrefix);
         int schedules = ensureRecentSchedules(venue, coachIds, adminId);
         int bookings = ensureRecentBookings(venue);
+        int dueBookings = ensureDueBookingsSettled(venue);
         int orders = ensureRecentOrders(venue, managerId, receptionId);
+        int todayOrders = ensureTodayOrders(venue, managerId, receptionId);
         int historyOrders = ensureHistoricOrders(venue, managerId, receptionId);
         int reviews = ensureReviews(venue);
         int followUps = ensureFollowUps(venue, salesId);
@@ -175,8 +177,8 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
             log.warn("[demo-showcase] {} 画像重建失败（不影响种子）：{}", venue.getCode(), ex.getMessage());
         }
 
-        log.info("[demo-showcase] {} 完成：教室 +{} / 新课 {} / 新会员 {} / 新排课 {} / 新预约 {} / 新订单 {}+{}历史 / 评价 {} / 回访 {} / 私教 {} / 潜客 {} / 计划 {} / 结算 {} / 消息门禁 {} / 体测 {} / 交班 {} / 券 {} / 画像 {}",
-                venue.getName(), rooms, courses, addedMembers, schedules, bookings, orders, historyOrders,
+        log.info("[demo-showcase] {} 完成：教室 +{} / 新课 {} / 新会员 {} / 新排课 {} / 新预约 {} / 到期结转 {} / 新订单 {}+今日{}+{}历史 / 评价 {} / 回访 {} / 私教 {} / 潜客 {} / 计划 {} / 结算 {} / 消息门禁 {} / 体测 {} / 交班 {} / 券 {} / 画像 {}",
+                venue.getName(), rooms, courses, addedMembers, schedules, bookings, dueBookings, orders, todayOrders, historyOrders,
                 reviews, followUps, privates, leads, plans, settlements, notices, measures, shifts, coupons, rebuilt);
     }
 
@@ -282,7 +284,7 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
             m.setCreatedBy(adminId);
             em.persist(m);
             em.flush();
-            LocalDateTime created = today.minusDays(i % Math.max(1, today.getDayOfMonth())).atTime(10 + i % 7, (i * 7) % 60);
+            LocalDateTime created = today.minusDays(1 + i % Math.max(1, today.getDayOfMonth() - 1)).atTime(10 + i % 7, (i * 7) % 60);
             if (created.isAfter(now)) created = now.minusMinutes(30);
             // @CreationTimestamp 会覆盖 created_at，入会时间单独写回
             fixTime("member", "created_at", m.getId(), created);
@@ -788,6 +790,153 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
                 }
                 made++;
             }
+        }
+        em.flush();
+        return made;
+    }
+
+    /**
+     * 跨天重跑：把「已过开课时间却仍是 BOOKED」的预约结转成到场/爽约。
+     *
+     * <p>前天以「未来课表」生成的预约是待上课状态；到了次日它们就过期了——不结转的话
+     * 今日到场是 0、排课仍是「待上课」，enrolled_count 也对不上（测试要求 = ATTENDED + NO_SHOW）。</p>
+     */
+    private int ensureDueBookingsSettled(VenueEntity venue) {
+        LocalDateTime now = LocalDateTime.now();
+        @SuppressWarnings("unchecked")
+        List<Object[]> rows = em.createQuery(
+                        "select b.id, s.id, s.scheduledStartTime, m.createdAt "
+                                + "from BookingEntity b, CourseScheduleEntity s, MemberEntity m "
+                                + "where b.scheduleId = s.id and b.memberId = m.id and b.status = 'BOOKED' "
+                                + "and s.venueId = :v and s.scheduledStartTime < :now order by s.scheduledStartTime, b.id")
+                .setParameter("v", venue.getId()).setParameter("now", now).getResultList();
+        if (rows.isEmpty()) return 0;
+
+        Set<Long> touched = new HashSet<>();
+        int made = 0;
+        for (Object[] r : rows) {
+            Long bid = ((Number) r[0]).longValue();
+            Long sid = ((Number) r[1]).longValue();
+            LocalDateTime start = (LocalDateTime) r[2];
+            LocalDateTime joined = (LocalDateTime) r[3];
+            BookingEntity b = em.find(BookingEntity.class, bid);
+            if (b == null) continue;
+            touched.add(sid);
+            if (joined != null && !joined.isBefore(start)) {
+                // 入会晚于开课的「预约」不成立：直接取消，不算占位
+                b.setStatus("CANCELLED");
+                b.setCancelledAt(start.minusHours(1));
+                b.setCancelReason("入会晚于开课");
+                em.persist(b);
+                continue;
+            }
+            if (rnd.nextInt(100) < 88) {
+                b.setStatus("ATTENDED");
+                LocalDateTime checkIn = start.minusMinutes(3 + rnd.nextInt(12));
+                if (joined != null && checkIn.isBefore(joined)) checkIn = joined.plusMinutes(1);
+                b.setCheckedInAt(checkIn);
+            } else {
+                b.setStatus("NO_SHOW");
+            }
+            em.persist(b);
+            made++;
+        }
+        em.flush();
+        for (Long sid : touched) {
+            em.createNativeQuery("update course_schedule set enrolled_count = (select count(*) from booking b "
+                            + "where b.schedule_id = :s and b.status in ('ATTENDED','NO_SHOW')) where id = :s")
+                    .setParameter("s", sid).executeUpdate();
+        }
+        em.createNativeQuery("update course_schedule set status = 'COMPLETED' where venue_id = :v "
+                        + "and scheduled_start_time < :now and status = 'SCHEDULED'")
+                .setParameter("v", venue.getId()).setParameter("now", now).executeUpdate();
+        em.flush();
+        return made;
+    }
+
+    /**
+     * 跨天重跑：如果「今天」还没有任何成功收款，补 4 笔今天的订单（今日营收 / 交班 / 大屏不空）。
+     * 首次建库那天由 ensureRecentOrders 已放了几笔今天的单 → 这里直接跳过。
+     */
+    private int ensureTodayOrders(VenueEntity venue, Long managerId, Long receptionId) {
+        LocalDate today = LocalDate.now();
+        long exists = ((Number) em.createQuery(
+                        "select count(p) from PaymentTransactionEntity p, SalesOrderEntity o where o.id = p.orderId and o.venueId = :v "
+                                + "and p.status = 'SUCCESS' and p.transactionType = 'PAYMENT' and p.occurredAt >= :s")
+                .setParameter("v", venue.getId()).setParameter("s", today.atStartOfDay()).getSingleResult()).longValue();
+        if (exists > 0) return 0;
+
+        List<Long> memberIds = em.createQuery(
+                        "select m.id from MemberEntity m where m.venueId = :v and m.status = 'ACTIVE' order by m.id", Long.class)
+                .setParameter("v", venue.getId()).getResultList();
+        List<MembershipProductEntity> products = em.createQuery(
+                        "select p from MembershipProductEntity p where p.venueId = :v order by p.id", MembershipProductEntity.class)
+                .setParameter("v", venue.getId()).getResultList();
+        if (memberIds.isEmpty() || products.isEmpty()) return 0;
+
+        Map<Long, LocalDateTime> joinedAt = memberJoinedAt(venue);
+        String[] methods = {"WECHAT", "ALIPAY", "CASH", "CARD"};
+        LocalDateTime now = LocalDateTime.now();
+        String vtag = String.valueOf(venue.getId());
+        String dayTag = String.format("%02d", today.getDayOfMonth());
+        int made = 0;
+        for (int i = 0; i < 4; i++) {
+            LocalDateTime paidAt = today.atTime(9 + i, 10 + rnd.nextInt(30));
+            if (paidAt.isAfter(now)) paidAt = now.minusMinutes(24L - i * 4L);
+            if (paidAt.toLocalDate().isBefore(today)) paidAt = today.atTime(0, 10 + i);
+            Long memberId = pickMemberJoinedBefore(joinedAt, memberIds, paidAt);
+            if (memberId == null) continue;
+            MembershipProductEntity p = products.get(rnd.nextInt(products.size()));
+
+            SalesOrderEntity o = new SalesOrderEntity();
+            o.setOrderNo("DMO26D" + vtag + dayTag + String.format("%03d", i));
+            o.setOrderType(i % 2 == 0 ? "NEW" : "RENEW");
+            o.setMemberId(memberId);
+            o.setProductId(p.getId());
+            o.setVenueId(venue.getId());
+            o.setOriginalAmount(p.getPrice());
+            o.setPaidAmount(p.getPrice());
+            o.setRefundedAmount(BigDecimal.ZERO);
+            o.setPaymentMethod(methods[i % methods.length]);
+            o.setStatus("PAID");
+            o.setOperatorId(i % 2 == 0 ? receptionId : managerId);
+            o.setPaidAt(paidAt);
+            o.setCreatedAt(paidAt);
+            em.persist(o);
+            em.flush();
+
+            PaymentTransactionEntity pay = new PaymentTransactionEntity();
+            pay.setTransactionNo("DMTX26D" + vtag + dayTag + String.format("%03d", i));
+            pay.setOrderId(o.getId());
+            pay.setTransactionType("PAYMENT");
+            pay.setAmount(p.getPrice());
+            pay.setPaymentMethod(o.getPaymentMethod());
+            pay.setStatus("SUCCESS");
+            pay.setExternalReference("DEMO-SHOWCASE-DAY");
+            pay.setOperatorId(o.getOperatorId());
+            pay.setOccurredAt(paidAt);
+            em.persist(pay);
+
+            MemberEntitlementEntity e = new MemberEntitlementEntity();
+            e.setEntitlementNo("DE26D" + vtag + dayTag + String.format("%03d", i));
+            e.setMemberId(memberId);
+            e.setProductId(p.getId());
+            e.setSourceOrderId(o.getId());
+            e.setVenueId(venue.getId());
+            e.setVenueScope("SINGLE");
+            e.setValidFrom(paidAt.toLocalDate());
+            int validity = p.getValidityDays() == null ? 30 : p.getValidityDays();
+            e.setValidUntil(paidAt.toLocalDate().plusDays(validity));
+            int total = p.getTotalUses() == null ? 0 : p.getTotalUses();
+            e.setTotalUses(total);
+            e.setRemainingUses(total > 0 ? total : null);
+            e.setStatus("ACTIVE");
+            em.persist(e);
+            em.flush();
+            if (VENUE_CODE.equals(venue.getCode())) {
+                ledger.initialize(e, o, p);
+            }
+            made++;
         }
         em.flush();
         return made;
@@ -1501,54 +1650,114 @@ public class DemoShowcaseSeeder implements ApplicationRunner {
 
     /* ==================== 体测档案（所有会员） ==================== */
 
+    /**
+     * 体测档案：保证<b>每个会员至少有 2 条</b>（趋势图至少需要两次测量才能画线）。
+     *
+     * <p>老会员原本 2~6 条的不动；只有 0~1 条的新会员补到 2 条。两个点分别是「入会当天」和「今天」，
+     * 数值按训练目标给出趋势（减脂：体重体脂腰围下降、肌肉略升；增肌：体重肌肉上升…），
+     * 且绝不早于入会日期。入会日期恰好是今天的，先把入会日期回退一天（否则同一天无法有两次测量）。</p>
+     */
     private int ensureBodyMeasurements(VenueEntity venue, Long recorderId) {
-        @SuppressWarnings("unchecked")
-        List<Object[]> members = em.createQuery(
-                        "select m.id, m.createdAt, m.trainingGoal, m.gender from MemberEntity m where m.venueId = :v "
-                                + "and not exists (select 1 from BodyMeasurementEntity b where b.memberId = m.id) order by m.id")
-                .setParameter("v", venue.getId()).getResultList();
-        if (members.isEmpty()) return 0;
         LocalDate today = LocalDate.now();
         String[] goals = {"FAT_LOSS", "MUSCLE_GAIN", "ENDURANCE", "POSTURE"};
+
+        @SuppressWarnings("unchecked")
+        List<Object[]> existingRows = em.createQuery(
+                        "select b.memberId, b.measuredOn, b.weightKg, b.bodyFatRate, b.muscleKg, b.waistCm "
+                                + "from BodyMeasurementEntity b where b.venueId = :v order by b.memberId, b.measuredOn")
+                .setParameter("v", venue.getId()).getResultList();
+        Map<Long, List<Object[]>> byMember = new HashMap<>();
+        for (Object[] r : existingRows) {
+            byMember.computeIfAbsent(((Number) r[0]).longValue(), k -> new ArrayList<>()).add(r);
+        }
+
+        @SuppressWarnings("unchecked")
+        List<Object[]> members = em.createQuery(
+                        "select m.id, m.createdAt, m.trainingGoal, m.gender from MemberEntity m where m.venueId = :v order by m.id")
+                .setParameter("v", venue.getId()).getResultList();
+
         int made = 0;
         for (int idx = 0; idx < members.size(); idx++) {
             Object[] r = members.get(idx);
             Long memberId = ((Number) r[0]).longValue();
+            List<Object[]> owns = byMember.getOrDefault(memberId, List.of());
+            if (owns.size() >= 2) continue; // 已有趋势的老会员不动
+
             LocalDate joined = r[1] == null ? today.minusDays(120) : ((LocalDateTime) r[1]).toLocalDate();
+            if (!joined.isBefore(today)) {
+                // 入会就是今天：同一天只保留最后一次测量，两条趋势画不出来 → 入会日期回退一天
+                joined = today.minusDays(1);
+                em.createNativeQuery("update member set created_at = :t where id = :id")
+                        .setParameter("t", joined.atTime(10, 0)).setParameter("id", memberId).executeUpdate();
+            }
             String goal = r[2] == null ? goals[idx % goals.length] : String.valueOf(r[2]);
             boolean male = "男".equals(String.valueOf(r[3]));
-            int count = 2 + idx % 2; // 2~3 条
-            LocalDate first = joined.plusDays(7);
-            if (first.isAfter(today)) first = joined; // 入会不足 7 天：最早只能测在入会当天，绝不能早于入会
-            double weight = (male ? 72 : 58) + (idx % 15);
-            double fat = (male ? 20 : 26) + (idx % 8) * 0.7;
-            double muscle = (male ? 52 : 38) + (idx % 6);
-            double waist = (male ? 84 : 72) + (idx % 10);
-            for (int k = 0; k < count; k++) {
-                LocalDate measuredOn = first.plusDays(30L * k);
-                if (measuredOn.isAfter(today)) break;
-                if ("FAT_LOSS".equals(goal)) { weight -= 1.6; fat -= 1.1; waist -= 1.2; }
-                else if ("MUSCLE_GAIN".equals(goal)) { weight += 0.9; muscle += 0.6; }
-                else { weight -= 0.3; }
-                BodyMeasurementEntity bm = new BodyMeasurementEntity();
-                bm.setMemberId(memberId);
-                bm.setVenueId(venue.getId());
-                bm.setMeasuredOn(measuredOn);
-                bm.setWeightKg(round1(weight));
-                bm.setBodyFatRate(round1(fat));
-                bm.setMuscleKg(round1(muscle));
-                bm.setWaistCm(round1(waist));
-                bm.setChestCm(round1(male ? 96 + idx % 5 : 86 + idx % 6));
-                bm.setHipCm(round1(male ? 97 + idx % 4 : 94 + idx % 5));
-                bm.setRestingHeartRate(62 + idx % 12);
-                bm.setNote("演示数据");
-                bm.setRecordedBy(recorderId);
-                em.persist(bm);
-                made++;
+
+            double stepW, stepF, stepM, stepWa;
+            if ("FAT_LOSS".equals(goal)) { stepW = -1.6; stepF = -1.0; stepM = 0.3; stepWa = -1.2; }
+            else if ("MUSCLE_GAIN".equals(goal)) { stepW = 0.9; stepF = -0.2; stepM = 0.6; stepWa = -0.2; }
+            else { stepW = -0.4; stepF = -0.4; stepM = 0.2; stepWa = -0.5; }
+
+            double baseWeight = (male ? 72 : 58) + (idx % 15);
+            double baseFat = (male ? 20 : 26) + (idx % 8) * 0.7;
+            double baseMuscle = (male ? 52 : 38) + (idx % 6);
+            double baseWaist = (male ? 84 : 72) + (idx % 10);
+
+            List<LocalDate> targets = new ArrayList<>();
+            targets.add(joined);
+            targets.add(today);
+
+            if (owns.isEmpty()) {
+                int k = 0;
+                for (LocalDate d : targets) {
+                    double w = baseWeight + stepW * k;
+                    double f = baseFat + stepF * k;
+                    double mu = baseMuscle + stepM * k;
+                    double wa = baseWaist + stepWa * k;
+                    persistMeasurement(venue, recorderId, memberId, d, w, f, mu, wa, male, idx);
+                    k++;
+                    made++;
+                }
+            } else {
+                Object[] last = owns.get(owns.size() - 1);
+                LocalDate anchorDate = (LocalDate) last[1];
+                double aW = last[2] == null ? baseWeight : ((BigDecimal) last[2]).doubleValue();
+                double aF = last[3] == null ? baseFat : ((BigDecimal) last[3]).doubleValue();
+                double aM = last[4] == null ? baseMuscle : ((BigDecimal) last[4]).doubleValue();
+                double aWa = last[5] == null ? baseWaist : ((BigDecimal) last[5]).doubleValue();
+                Set<LocalDate> have = new HashSet<>();
+                for (Object[] o : owns) have.add((LocalDate) o[1]);
+                for (LocalDate d : targets) {
+                    if (have.contains(d)) continue;
+                    long days = java.time.temporal.ChronoUnit.DAYS.between(anchorDate, d);
+                    double t = days >= 0 ? Math.max(1.0, days / 30.0) : -Math.max(1.0, -days / 30.0);
+                    persistMeasurement(venue, recorderId, memberId, d,
+                            aW + stepW * t, aF + stepF * t, aM + stepM * t, aWa + stepWa * t, male, idx);
+                    made++;
+                }
             }
+            if (made % 100 == 0) em.flush();
         }
         em.flush();
         return made;
+    }
+
+    private void persistMeasurement(VenueEntity venue, Long recorderId, Long memberId, LocalDate date,
+                                    double w, double f, double mu, double wa, boolean male, int idx) {
+        BodyMeasurementEntity bm = new BodyMeasurementEntity();
+        bm.setMemberId(memberId);
+        bm.setVenueId(venue.getId());
+        bm.setMeasuredOn(date);
+        bm.setWeightKg(round1(w));
+        bm.setBodyFatRate(round1(Math.max(5, f)));
+        bm.setMuscleKg(round1(Math.max(15, mu)));
+        bm.setWaistCm(round1(Math.max(50, wa)));
+        bm.setChestCm(round1(male ? 96 + idx % 5 : 86 + idx % 6));
+        bm.setHipCm(round1(male ? 97 + idx % 4 : 94 + idx % 5));
+        bm.setRestingHeartRate(62 + idx % 12);
+        bm.setNote("演示数据");
+        bm.setRecordedBy(recorderId);
+        em.persist(bm);
     }
 
     /* ==================== 交班与日结（近 14 天 + 今天） ==================== */
